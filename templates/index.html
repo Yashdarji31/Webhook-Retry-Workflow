@@ -1,0 +1,408 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Webhook Retry Workflow</title>
+
+    <style>
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            padding: 30px;
+            background: #0b1120;
+            color: #e5e7eb;
+            font-family: Arial, sans-serif;
+        }
+
+        .container {
+            max-width: 950px;
+            margin: auto;
+        }
+
+        h1, h2 {
+            color: #38bdf8;
+        }
+
+        .subtitle {
+            color: #94a3b8;
+            margin-bottom: 30px;
+        }
+
+        .panel {
+            background: #172033;
+            padding: 24px;
+            border-radius: 12px;
+            margin-bottom: 22px;
+            border: 1px solid #29364d;
+        }
+
+        textarea, input {
+            width: 100%;
+            background: #0b1120;
+            color: #d1fae5;
+            border: 1px solid #475569;
+            border-radius: 8px;
+            padding: 13px;
+            font-size: 14px;
+            margin-top: 8px;
+        }
+
+        textarea {
+            min-height: 220px;
+            font-family: Consolas, monospace;
+            resize: vertical;
+        }
+
+        button {
+            margin: 12px 8px 0 0;
+            padding: 12px 20px;
+            background: #0284c7;
+            color: white;
+            border: none;
+            border-radius: 7px;
+            cursor: pointer;
+            font-weight: bold;
+        }
+
+        button:hover {
+            background: #0369a1;
+        }
+
+        button:disabled {
+            opacity: 0.6;
+            cursor: wait;
+        }
+
+        .approve {
+            background: #15803d;
+        }
+
+        .approve:hover {
+            background: #166534;
+        }
+
+        .reject {
+            background: #b91c1c;
+        }
+
+        .reject:hover {
+            background: #991b1b;
+        }
+
+        pre {
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+            background: #0b1120;
+            padding: 18px;
+            border-radius: 8px;
+            color: #cbd5e1;
+            overflow-x: auto;
+        }
+
+        .status {
+            font-weight: bold;
+            margin-bottom: 12px;
+        }
+
+        .success {
+            color: #4ade80;
+        }
+
+        .failed, .rejected {
+            color: #f87171;
+        }
+
+        .pending {
+            color: #fbbf24;
+        }
+
+        .footer {
+            text-align: center;
+            color: #64748b;
+            font-size: 13px;
+            margin-top: 30px;
+        }
+    </style>
+</head>
+
+<body>
+<div class="container">
+
+    <h1>Webhook Retry Workflow</h1>
+
+    <p class="subtitle">
+        Intelligent event validation, mock delivery and bounded
+        exponential backoff retry automation.
+    </p>
+
+    <div class="panel">
+        <h2>Webhook Event Input</h2>
+
+        <p>
+            Enter a JSON event. Simulate temporary failures using
+            failures_before_success (0–5).
+        </p>
+
+        <textarea id="eventInput">{
+  "event_id": "EVT-001",
+  "event_type": "order.created",
+  "payload": {
+    "order_id": 101,
+    "amount": 500
+  },
+  "failures_before_success": 2
+}</textarea>
+
+        <button id="runButton" onclick="runWorkflow()">
+            Execute Workflow
+        </button>
+    </div>
+
+    <div class="panel">
+        <h2>Execution Result</h2>
+
+        <div id="status" class="status">
+            Waiting for execution...
+        </div>
+
+        <p id="attempts"></p>
+
+        <pre id="output">Workflow logs will appear here.</pre>
+    </div>
+
+    <div class="panel">
+        <h2>Human Approval Gate</h2>
+
+        <p>
+            Request human approval before a simulated external action.
+            No external action is executed by this prototype.
+        </p>
+
+        <label for="approvalEventId">Event ID</label>
+
+        <input
+            id="approvalEventId"
+            type="text"
+            value="EVT-APPROVAL-001"
+            maxlength="100"
+            placeholder="Enter event ID"
+        >
+
+        <button id="requestButton" onclick="requestApproval()">
+            Request Approval
+        </button>
+
+        <div id="approvalStatus" class="status">
+            No approval request created.
+        </div>
+
+        <button
+            id="approveButton"
+            class="approve"
+            onclick="decideApproval(true)"
+            disabled
+        >
+            Approve
+        </button>
+
+        <button
+            id="rejectButton"
+            class="reject"
+            onclick="decideApproval(false)"
+            disabled
+        >
+            Reject
+        </button>
+
+        <pre id="approvalOutput">
+Approval information will appear here.
+        </pre>
+    </div>
+
+    <div class="footer">
+        AUTO-049 | AI Automations | Mock Webhook Environment
+    </div>
+
+</div>
+
+<script>
+let approvalPending = false;
+
+async function runWorkflow() {
+    const button = document.getElementById("runButton");
+    const status = document.getElementById("status");
+    const output = document.getElementById("output");
+    const attempts = document.getElementById("attempts");
+
+    let event;
+
+    try {
+        event = JSON.parse(
+            document.getElementById("eventInput").value
+        );
+    } catch (error) {
+        status.textContent = "Invalid JSON";
+        status.className = "status rejected";
+        output.textContent = "Please enter valid JSON.";
+        attempts.textContent = "";
+        return;
+    }
+
+    button.disabled = true;
+    button.textContent = "Executing...";
+    status.textContent = "Workflow running...";
+    status.className = "status";
+    output.textContent = "Processing webhook event...";
+    attempts.textContent = "";
+
+    try {
+        const response = await fetch("/run", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify(event)
+        });
+
+        const result = await response.json();
+
+        status.textContent = "Status: " + result.status.toUpperCase();
+        status.className = "status " + result.status;
+
+        attempts.textContent =
+            "Total delivery attempts: " + (result.attempts ?? 0);
+
+        output.textContent = JSON.stringify(result, null, 2);
+
+    } catch (error) {
+        status.textContent = "Request failed";
+        status.className = "status failed";
+        output.textContent = error.message;
+    } finally {
+        button.disabled = false;
+        button.textContent = "Execute Workflow";
+    }
+}
+
+
+async function requestApproval() {
+    const eventId = document.getElementById(
+        "approvalEventId"
+    ).value.trim();
+
+    const status = document.getElementById("approvalStatus");
+    const output = document.getElementById("approvalOutput");
+    const button = document.getElementById("requestButton");
+
+    if (!eventId) {
+        status.textContent = "Please enter an event ID.";
+        status.className = "status rejected";
+        return;
+    }
+
+    button.disabled = true;
+
+    try {
+        const response = await fetch("/approval/request", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+                event_id: eventId
+            })
+        });
+
+        const result = await response.json();
+
+        if (!response.ok) {
+            throw new Error(result.error || result.message);
+        }
+
+        approvalPending = true;
+
+        status.textContent = "Approval status: PENDING";
+        status.className = "status pending";
+
+        output.textContent = JSON.stringify(result, null, 2);
+
+        document.getElementById("approveButton").disabled = false;
+        document.getElementById("rejectButton").disabled = false;
+
+    } catch (error) {
+        status.textContent = "Approval request failed";
+        status.className = "status rejected";
+        output.textContent = error.message;
+    } finally {
+        button.disabled = false;
+    }
+}
+
+
+async function decideApproval(approved) {
+    const eventId = document.getElementById(
+        "approvalEventId"
+    ).value.trim();
+
+    const status = document.getElementById("approvalStatus");
+    const output = document.getElementById("approvalOutput");
+
+    if (!approvalPending) {
+        status.textContent = "Create an approval request first.";
+        status.className = "status rejected";
+        return;
+    }
+
+    const approveButton = document.getElementById("approveButton");
+    const rejectButton = document.getElementById("rejectButton");
+
+    approveButton.disabled = true;
+    rejectButton.disabled = true;
+
+    try {
+        const response = await fetch("/approval/decide", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+                event_id: eventId,
+                approved: approved
+            })
+        });
+
+        const result = await response.json();
+
+        if (!response.ok) {
+            throw new Error(result.error || result.message);
+        }
+
+        approvalPending = false;
+
+        status.textContent =
+            "Approval status: " + result.approval_status.toUpperCase();
+
+        status.className = "status " + result.approval_status;
+
+        output.textContent = JSON.stringify(result, null, 2);
+
+    } catch (error) {
+        status.textContent = "Approval decision failed";
+        status.className = "status rejected";
+        output.textContent = error.message;
+    } finally {
+        if (approvalPending) {
+            approveButton.disabled = false;
+            rejectButton.disabled = false;
+        }
+    }
+}
+</script>
+
+</body>
+</html>
