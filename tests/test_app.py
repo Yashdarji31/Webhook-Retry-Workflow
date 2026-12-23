@@ -1,0 +1,502 @@
+import pytest
+
+from app import app, approval_manager
+
+@pytest.fixture
+def client():
+    app.config["TESTING"] = True
+
+    with app.test_client() as test_client:
+        yield test_client
+
+
+def create_approval_payload(event_id):
+    return {
+        "event_id": event_id,
+        "event_type": "order.created",
+        "data": {
+            "order_id": f"ORD-{event_id}",
+            "amount": 2500
+        }
+    }
+
+
+# --------------------------------------------------
+# HOME AND HEALTH ENDPOINT TESTS
+# --------------------------------------------------
+
+def test_home_endpoint(client):
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert response.json["project"] == "AUTO-049"
+    assert response.json["status"] == "running"
+
+
+def test_health_endpoint(client):
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json["status"] == "healthy"
+
+
+# --------------------------------------------------
+# WEBHOOK ENDPOINT TESTS
+# --------------------------------------------------
+
+def test_webhook_endpoint_success(client):
+    payload = {
+        "event_id": "API-EVT-001",
+        "event_type": "order.created",
+        "data": {
+            "order_id": "API-ORD-001",
+            "amount": 2500
+        }
+    }
+
+    response = client.post("/webhook", json=payload)
+
+    assert response.status_code == 202
+    assert response.json["status"] == "pending"
+
+
+def test_webhook_endpoint_invalid_payload(client):
+    payload = {
+        "event_id": "API-EVT-INVALID-001",
+        "event_type": "invalid.event",
+        "data": {}
+    }
+
+    response = client.post("/webhook", json=payload)
+
+    assert response.status_code == 400
+    assert response.json["status"] == "failed"
+
+
+def test_webhook_endpoint_non_json(client):
+    response = client.post(
+        "/webhook",
+        data="Not JSON",
+        content_type="text/plain"
+    )
+
+    assert response.status_code == 415
+
+
+def test_webhook_endpoint_duplicate_event(client):
+    payload = {
+        "event_id": "API-EVT-DUPLICATE-001",
+        "event_type": "order.created",
+        "data": {
+            "order_id": "API-ORD-DUPLICATE-001",
+            "amount": 3000
+        }
+    }
+
+    first_response = client.post("/webhook", json=payload)
+    second_response = client.post("/webhook", json=payload)
+
+    assert first_response.status_code == 202
+    assert second_response.status_code == 409
+
+
+def test_webhook_endpoint_retry_success(client):
+    payload = {
+        "event_id": "API-EVT-RETRY-001",
+        "event_type": "order.created",
+        "data": {
+            "order_id": "API-ORD-RETRY-001",
+            "amount": 4500
+        },
+        "failures_before_success": 2,
+        "max_retries": 3,
+        "base_delay": 0
+    }
+
+    response = client.post("/webhook", json=payload)
+
+    assert response.status_code == 202
+
+    approval_response = client.post(
+        "/approval/decide",
+        json={
+            "event_id": "API-EVT-RETRY-001",
+            "decision": "approve"
+        }
+    )
+
+    assert approval_response.status_code == 200
+
+    process_response = client.post(
+        "/approval/process",
+        json={"event_id": "API-EVT-RETRY-001"}
+    )
+
+    assert process_response.status_code == 200
+    assert process_response.json["status"] == "success"
+
+
+def test_webhook_endpoint_retry_failure(client):
+    payload = {
+        "event_id": "API-EVT-RETRY-002",
+        "event_type": "order.created",
+        "data": {
+            "order_id": "API-ORD-RETRY-002",
+            "amount": 5500
+        },
+        "failures_before_success": 5,
+        "max_retries": 2,
+        "base_delay": 0
+    }
+
+    response = client.post("/webhook", json=payload)
+
+    assert response.status_code == 202
+
+    approval_response = client.post(
+        "/approval/decide",
+        json={
+            "event_id": "API-EVT-RETRY-002",
+            "decision": "approve"
+        }
+    )
+
+    assert approval_response.status_code == 200
+
+    process_response = client.post(
+        "/approval/process",
+        json={"event_id": "API-EVT-RETRY-002"}
+    )
+
+    assert process_response.status_code == 400
+    assert process_response.json["status"] == "failed"
+
+
+def test_webhook_endpoint_negative_max_retries(client):
+    payload = create_approval_payload("API-EVT-NEGATIVE-RETRIES")
+    payload["max_retries"] = -1
+
+    response = client.post("/webhook", json=payload)
+
+    assert response.status_code == 400
+
+
+def test_webhook_endpoint_invalid_base_delay(client):
+    payload = create_approval_payload("API-EVT-INVALID-DELAY")
+    payload["base_delay"] = "invalid"
+
+    response = client.post("/webhook", json=payload)
+
+    assert response.status_code == 400
+
+
+def test_webhook_endpoint_negative_failures_before_success(client):
+    payload = create_approval_payload("API-EVT-NEGATIVE-FAILURES")
+    payload["failures_before_success"] = -1
+
+    response = client.post("/webhook", json=payload)
+
+    assert response.status_code == 400
+
+
+def test_webhook_endpoint_boolean_max_retries(client):
+    payload = create_approval_payload("API-EVT-BOOLEAN-RETRIES")
+    payload["max_retries"] = True
+
+    response = client.post("/webhook", json=payload)
+
+    assert response.status_code == 400
+
+
+def test_webhook_endpoint_boolean_base_delay(client):
+    payload = create_approval_payload("API-EVT-BOOLEAN-DELAY")
+    payload["base_delay"] = True
+
+    response = client.post("/webhook", json=payload)
+
+    assert response.status_code == 400
+
+
+# --------------------------------------------------
+# APPROVAL REQUEST ENDPOINT TESTS
+# --------------------------------------------------
+
+def test_approval_request_success(client):
+    payload = create_approval_payload("APP-API-001")
+
+    response = client.post("/approval/request", json=payload)
+
+    assert response.status_code == 202
+    assert response.json["status"] == "pending"
+
+
+def test_approval_request_invalid_payload(client):
+    payload = {
+        "event_id": "APP-API-002",
+        "event_type": "invalid.event",
+        "data": {}
+    }
+
+    response = client.post("/approval/request", json=payload)
+
+    assert response.status_code == 400
+    assert response.json["status"] == "failed"
+
+
+def test_approval_request_duplicate(client):
+    payload = create_approval_payload("APP-API-003")
+
+    first_response = client.post("/approval/request", json=payload)
+    second_response = client.post("/approval/request", json=payload)
+
+    assert first_response.status_code == 202
+    assert second_response.status_code == 409
+
+
+def test_approval_request_non_json(client):
+    response = client.post(
+        "/approval/request",
+        data="Not JSON",
+        content_type="text/plain"
+    )
+
+    assert response.status_code == 415
+
+
+# --------------------------------------------------
+# APPROVAL DECISION ENDPOINT TESTS
+# --------------------------------------------------
+
+def test_approval_decision_approve(client):
+    payload = create_approval_payload("APP-API-004")
+
+    client.post("/approval/request", json=payload)
+
+    response = client.post(
+        "/approval/decide",
+        json={
+            "event_id": "APP-API-004",
+            "decision": "approve"
+        }
+    )
+
+    assert response.status_code == 200
+    assert response.json["status"] == "approved"
+
+
+def test_approval_decision_reject(client):
+    payload = create_approval_payload("APP-API-005")
+
+    client.post("/approval/request", json=payload)
+
+    response = client.post(
+        "/approval/decide",
+        json={
+            "event_id": "APP-API-005",
+            "decision": "reject"
+        }
+    )
+
+    assert response.status_code == 200
+    assert response.json["status"] == "rejected"
+
+
+def test_approval_decision_invalid(client):
+    response = client.post(
+        "/approval/decide",
+        json={
+            "event_id": "APP-API-006",
+            "decision": "maybe"
+        }
+    )
+
+    assert response.status_code == 400
+
+
+def test_approval_decision_event_not_found(client):
+    response = client.post(
+        "/approval/decide",
+        json={
+            "event_id": "UNKNOWN-APP-EVENT",
+            "decision": "approve"
+        }
+    )
+
+    assert response.status_code == 404
+
+
+# --------------------------------------------------
+# APPROVED WEBHOOK PROCESSING TESTS
+# --------------------------------------------------
+
+def test_approval_process_pending_event(client):
+    payload = create_approval_payload("APP-API-007")
+
+    client.post("/approval/request", json=payload)
+
+    response = client.post(
+        "/approval/process",
+        json={"event_id": "APP-API-007"}
+    )
+
+    assert response.status_code == 409
+    assert response.json["status"] == "pending"
+
+
+def test_approval_process_approved_event(client):
+    payload = create_approval_payload("APP-API-008")
+
+    client.post("/approval/request", json=payload)
+
+    client.post(
+        "/approval/decide",
+        json={
+            "event_id": "APP-API-008",
+            "decision": "approve"
+        }
+    )
+
+    response = client.post(
+        "/approval/process",
+        json={"event_id": "APP-API-008"}
+    )
+
+    assert response.status_code == 200
+    assert response.json["status"] == "success"
+
+
+def test_rejected_event_cannot_be_processed(client):
+    payload = create_approval_payload("order-rejected-001")
+
+    # Submit webhook
+    submit_response = client.post("/webhook", json=payload)
+    assert submit_response.status_code == 202
+
+    # Reject the event
+    decision_response = client.post(
+        "/approval/decide",
+        json={
+            "event_id": "order-rejected-001",
+            "decision": "reject"
+        }
+    )
+    assert decision_response.status_code == 200
+    assert decision_response.json["status"] == "rejected"
+
+    # Attempt to process rejected event
+    process_response = client.post(
+        "/approval/process",
+        json={"event_id": "order-rejected-001"}
+    )
+
+    assert process_response.status_code == 409
+    assert process_response.json["status"] == "rejected"
+
+
+def test_processed_event_cannot_be_processed_twice(client):
+    payload = create_approval_payload("order-processed-001")
+
+    # Submit webhook
+    submit_response = client.post("/webhook", json=payload)
+    assert submit_response.status_code == 202
+
+    # Approve the event
+    decision_response = client.post(
+        "/approval/decide",
+        json={
+            "event_id": "order-processed-001",
+            "decision": "approve"
+        }
+    )
+    assert decision_response.status_code == 200
+
+    # Process the event successfully
+    first_response = client.post(
+        "/approval/process",
+        json={"event_id": "order-processed-001"}
+    )
+
+    assert first_response.status_code == 200
+    assert first_response.json["status"] == "success"
+
+    # Attempt to process the same event again
+    second_response = client.post(
+        "/approval/process",
+        json={"event_id": "order-processed-001"}
+    )
+
+    assert second_response.status_code == 409
+    assert second_response.json["status"] == "processed"
+
+
+def test_failed_delivery_can_be_attempted_again(client, monkeypatch):
+    event_id = "test-recovery-event"
+
+    # Create approval request
+    response = client.post(
+        "/webhook",
+        json=create_approval_payload(event_id)
+    )
+    assert response.status_code == 202
+
+    # Approve event
+    response = client.post(
+        "/approval/decide",
+        json={
+            "event_id": event_id,
+            "decision": "approve"
+        }
+    )
+    assert response.status_code == 200
+
+    # Simulate first delivery failure, then success
+    results = [
+        {
+            "status": "failed",
+            "message": "Temporary delivery failure",
+            "data": None
+        },
+        {
+            "status": "success",
+            "message": "Webhook delivered successfully",
+            "data": {"event_id": event_id}
+        }
+    ]
+
+    def mock_process_webhook(payload, **kwargs):
+        return results.pop(0)
+
+    monkeypatch.setattr(
+        "app.process_webhook",
+        mock_process_webhook
+    )
+
+    # First processing attempt should fail
+    response = client.post(
+        "/approval/process",
+        json={"event_id": event_id}
+    )
+
+    assert response.status_code == 400
+    assert response.json["status"] == "failed"
+
+    # Approval should remain available after failure
+    assert (
+        approval_manager.pending_approvals[event_id]["status"]
+        == "approved"
+    )
+
+    # Second processing attempt should succeed
+    response = client.post(
+        "/approval/process",
+        json={"event_id": event_id}
+    )
+
+    assert response.status_code == 200
+    assert response.json["status"] == "success"
+
+    # Event should now be marked as processed
+    assert (
+        approval_manager.pending_approvals[event_id]["status"]
+        == "processed"
+    )
