@@ -30,3 +30,20 @@ def test_event_can_be_checked_without_registration(deduplicator):
     deduplicator.is_duplicate("EVT-001")
 
     assert deduplicator.is_duplicate("EVT-001") is False
+
+
+def test_processed_event_persists_across_instances(tmp_path):
+    db_path = tmp_path / "persistent_events.db"
+
+    # First instance registers the processed event.
+    first_database = Database(db_path)
+    first_deduplicator = EventDeduplicator(first_database)
+
+    first_deduplicator.mark_as_processed("EVT-PERSIST-002")
+
+    # Second instance opens the same database.
+    second_database = Database(db_path)
+    second_deduplicator = EventDeduplicator(second_database)
+
+    # The second instance must recognize the event.
+    assert second_deduplicator.is_duplicate("EVT-PERSIST-002") is True

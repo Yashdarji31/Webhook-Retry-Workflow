@@ -155,3 +155,60 @@ def test_cannot_process_event_twice(manager):
 
     assert result["status"] == "processed"
     assert result["message"] == "Only approved events can be processed"
+
+
+def test_approval_persists_across_manager_instances(tmp_path):
+    db_path = tmp_path / "persistent_approval.db"
+
+    first_database = Database(db_path)
+    first_manager = ApprovalManager(first_database)
+
+    first_manager.request_approval(
+        "EVT-PERSIST-001",
+        {
+            "event_type": "order.created",
+            "data": {
+                "order_id": "ORD-001",
+                "amount": 500
+            }
+        }
+    )
+
+    second_database = Database(db_path)
+    second_manager = ApprovalManager(second_database)
+
+    approval = second_manager.get_approval("EVT-PERSIST-001")
+
+    assert approval is not None
+    assert approval["status"] == "pending"
+    assert approval["payload"]["data"]["order_id"] == "ORD-001"
+    
+
+def test_database_reinitialization_preserves_approval(tmp_path):
+    db_path = tmp_path / "reinitialized.db"
+
+    # Create database and store an approval.
+    first_database = Database(db_path)
+    first_manager = ApprovalManager(first_database)
+
+    first_manager.request_approval(
+        "EVT-PERSIST-003",
+        {
+            "event_type": "order.created",
+            "data": {
+                "order_id": "ORD-003",
+                "amount": 750
+            }
+        }
+    )
+
+    # Initialize the same database again.
+    second_database = Database(db_path)
+    second_manager = ApprovalManager(second_database)
+
+    # Existing data must remain available.
+    approval = second_manager.get_approval("EVT-PERSIST-003")
+
+    assert approval is not None
+    assert approval["status"] == "pending"
+    assert approval["payload"]["data"]["amount"] == 750
