@@ -8,15 +8,6 @@ class ApprovalManager:
         self.database = database or Database()
 
     def request_approval(self, event_id, payload, retry_config=None):
-        existing = self.get_approval(event_id)
-
-        if existing:
-            return {
-                "event_id": event_id,
-                "status": existing["status"],
-                "message": "Approval request already exists"
-            }
-
         config = retry_config or {
             "failures_before_success": 0,
             "max_retries": 3,
@@ -24,9 +15,9 @@ class ApprovalManager:
         }
 
         with self.database.get_connection() as connection:
-            connection.execute(
+            cursor = connection.execute(
                 """
-                INSERT INTO approval_requests
+                INSERT OR IGNORE INTO approval_requests
                 (event_id, payload, retry_config, status)
                 VALUES (?, ?, ?, ?)
                 """,
@@ -37,6 +28,24 @@ class ApprovalManager:
                     "pending"
                 )
             )
+
+            inserted = cursor.rowcount == 1
+
+            if not inserted:
+                row = connection.execute(
+                    """
+                    SELECT status
+                    FROM approval_requests
+                    WHERE event_id = ?
+                    """,
+                    (event_id,)
+                ).fetchone()
+
+                return {
+                    "event_id": event_id,
+                    "status": row["status"] if row else "unknown",
+                    "message": "Approval request already exists"
+                }
 
         return {
             "event_id": event_id,
@@ -66,6 +75,30 @@ class ApprovalManager:
         }
 
     def _update_status(self, event_id, new_status, allowed_statuses):
+        placeholders = ", ".join(
+            "?" for _ in allowed_statuses
+        )
+
+        with self.database.get_connection() as connection:
+            cursor = connection.execute(
+                f"""
+                UPDATE approval_requests
+                SET status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE event_id = ?
+                AND status IN ({placeholders})
+                """,
+                (new_status, event_id, *allowed_statuses)
+            )
+
+            updated = cursor.rowcount == 1
+
+        if updated:
+            return {
+                "event_id": event_id,
+                "status": new_status,
+                "message": f"Event {new_status} successfully"
+            }
+
         approval = self.get_approval(event_id)
 
         if approval is None:
@@ -75,27 +108,10 @@ class ApprovalManager:
                 "message": "Approval request not found"
             }
 
-        if approval["status"] not in allowed_statuses:
-            return {
-                "event_id": event_id,
-                "status": approval["status"],
-                "message": "Approval request has already been decided"
-            }
-
-        with self.database.get_connection() as connection:
-            connection.execute(
-                """
-                UPDATE approval_requests
-                SET status = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE event_id = ?
-                """,
-                (new_status, event_id)
-            )
-
         return {
             "event_id": event_id,
-            "status": new_status,
-            "message": f"Event {new_status} successfully"
+            "status": approval["status"],
+            "message": "Approval request has already been decided"
         }
 
     def approve_event(self, event_id):
@@ -113,6 +129,26 @@ class ApprovalManager:
         )
 
     def mark_as_processed(self, event_id):
+        with self.database.get_connection() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE approval_requests
+                SET status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE event_id = ?
+                AND status = ?
+                """,
+                ("processed", event_id, "approved")
+            )
+
+            updated = cursor.rowcount == 1
+
+        if updated:
+            return {
+                "event_id": event_id,
+                "status": "processed",
+                "message": "Event processed successfully"
+            }
+
         approval = self.get_approval(event_id)
 
         if approval is None:
@@ -122,25 +158,8 @@ class ApprovalManager:
                 "message": "Approval request not found"
             }
 
-        if approval["status"] != "approved":
-            return {
-                "event_id": event_id,
-                "status": approval["status"],
-                "message": "Only approved events can be processed"
-            }
-
-        with self.database.get_connection() as connection:
-            connection.execute(
-                """
-                UPDATE approval_requests
-                SET status = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE event_id = ?
-                """,
-                ("processed", event_id)
-            )
-
         return {
             "event_id": event_id,
-            "status": "processed",
-            "message": "Event processed successfully"
+            "status": approval["status"],
+            "message": "Only approved events can be processed"
         }
