@@ -39,6 +39,7 @@ def test_boolean_max_retries():
             base_delay=0
         )
 
+
 def test_retry_success_after_failures():
     connector = MockWebhookConnector(
         failures_before_success=2
@@ -69,3 +70,92 @@ def test_retry_failure_after_maximum_attempts():
 
     assert result["status"] == "failed"
     assert result["attempts"] == 4
+
+
+
+def test_excessive_max_retries():
+    connector = MockWebhookConnector()
+
+    with pytest.raises(ValueError):
+        execute_with_retry(
+            connector,
+            {"event_id": "EVT-006"},
+            max_retries=11,
+            base_delay=0
+        )
+
+
+def test_excessive_base_delay():
+    connector = MockWebhookConnector()
+
+    with pytest.raises(ValueError):
+        execute_with_retry(
+            connector,
+            {"event_id": "EVT-007"},
+            max_retries=3,
+            base_delay=61
+        )
+
+
+def test_infinite_base_delay():
+    connector = MockWebhookConnector()
+
+    with pytest.raises(ValueError):
+        execute_with_retry(
+            connector,
+            {"event_id": "EVT-008"},
+            max_retries=3,
+            base_delay=float("inf")
+        )
+
+
+def test_nan_base_delay():
+    connector = MockWebhookConnector()
+
+    with pytest.raises(ValueError):
+        execute_with_retry(
+            connector,
+            {"event_id": "EVT-009"},
+            max_retries=3,
+            base_delay=float("nan")
+        )
+
+
+def test_boolean_base_delay():
+    connector = MockWebhookConnector()
+
+    with pytest.raises(ValueError):
+        execute_with_retry(
+            connector,
+            {"event_id": "EVT-010"},
+            max_retries=3,
+            base_delay=True
+        )
+
+
+
+from unittest.mock import patch
+
+
+def test_retry_delay_never_exceeds_maximum():
+    connector = MockWebhookConnector(
+        failures_before_success=3
+    )
+
+    with patch("src.retry_handler.time.sleep") as mocked_sleep:
+        result = execute_with_retry(
+            connector,
+            {"event_id": "EVT-DELAY-001"},
+            max_retries=3,
+            base_delay=40
+        )
+
+    assert result["status"] == "success"
+
+    actual_delays = [
+        call.args[0]
+        for call in mocked_sleep.call_args_list
+    ]
+
+    assert actual_delays == [40, 60, 60]
+    assert all(delay <= 60 for delay in actual_delays)
