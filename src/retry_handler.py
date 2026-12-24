@@ -19,6 +19,7 @@ def execute_with_retry(
 ):
     """
     Execute webhook delivery with bounded exponential backoff.
+    Retry both unsuccessful responses and connector exceptions.
     """
 
     # Validate maximum retries.
@@ -44,6 +45,8 @@ def execute_with_retry(
             f"base_delay must be between 0 and {MAX_BASE_DELAY}"
         )
 
+    result = None
+
     # Execute delivery and retry on failure.
     for attempt in range(max_retries + 1):
 
@@ -52,9 +55,22 @@ def execute_with_retry(
             attempt + 1
         )
 
-        result = connector.send(payload)
+        try:
+            result = connector.send(payload)
 
-        if result["success"]:
+        except Exception as error:
+            logger.exception(
+                "Connector exception on attempt %s",
+                attempt + 1
+            )
+
+            result = {
+                "success": False,
+                "message": str(error),
+                "error_type": type(error).__name__
+            }
+
+        if result.get("success") is True:
             logger.info(
                 "Delivery successful on attempt %s",
                 attempt + 1
@@ -70,7 +86,7 @@ def execute_with_retry(
         logger.warning(
             "Delivery failed on attempt %s: %s",
             attempt + 1,
-            result["message"]
+            result.get("message", "Unknown delivery failure")
         )
 
         if attempt < max_retries:

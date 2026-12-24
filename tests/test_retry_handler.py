@@ -1,5 +1,6 @@
 from src.mock_connector import MockWebhookConnector
 from src.retry_handler import execute_with_retry
+from unittest.mock import Mock
 
 import pytest
 
@@ -159,3 +160,80 @@ def test_retry_delay_never_exceeds_maximum():
 
     assert actual_delays == [40, 60, 60]
     assert all(delay <= 60 for delay in actual_delays)
+
+
+
+def test_retry_after_connector_exception(monkeypatch):
+    connector = Mock()
+
+    connector.send.side_effect = [
+        ConnectionError("Network unavailable"),
+        {
+            "success": True,
+            "message": "Webhook delivered successfully"
+        }
+    ]
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: None
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-EXCEPTION-001"},
+        max_retries=2,
+        base_delay=0
+    )
+
+    assert result["status"] == "success"
+    assert result["attempts"] == 2
+    assert connector.send.call_count == 2
+
+
+def test_connector_exception_after_maximum_retries(monkeypatch):
+    connector = Mock()
+
+    connector.send.side_effect = ConnectionError(
+        "Network unavailable"
+    )
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: None
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-EXCEPTION-002"},
+        max_retries=2,
+        base_delay=0
+    )
+
+    assert result["status"] == "failed"
+    assert result["attempts"] == 3
+    assert connector.send.call_count == 3
+
+
+def test_connector_exception_does_not_exceed_retry_limit(monkeypatch):
+    connector = Mock()
+
+    connector.send.side_effect = TimeoutError(
+        "Request timed out"
+    )
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: None
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-EXCEPTION-003"},
+        max_retries=1,
+        base_delay=0
+    )
+
+    assert result["status"] == "failed"
+    assert result["attempts"] == 2
+    assert connector.send.call_count == 2
