@@ -3,6 +3,9 @@ from flask import Flask, jsonify, request
 from src.workflow import process_webhook
 from src.logger_config import configure_logger
 from src.approval import ApprovalManager
+from src.idempotency import EventDeduplicator
+from src.database import Database
+from src.validator import validate_webhook_payload
 
 
 app = Flask(__name__)
@@ -10,8 +13,12 @@ app = Flask(__name__)
 # Configure application logging
 configure_logger()
 
-# Initialize approval manager
-approval_manager = ApprovalManager()
+# Initialize one shared database instance
+database = Database()
+
+# Share the database across application components
+approval_manager = ApprovalManager(database)
+deduplicator = EventDeduplicator(database)
 
 
 @app.route("/", methods=["GET"])
@@ -30,18 +37,15 @@ def health_check():
     }), 200
 
 
-
 @app.route("/webhook", methods=["POST"])
 def receive_webhook():
 
-    # Step 1: Check request content type
     if not request.is_json:
         return jsonify({
             "status": "error",
             "message": "Request must contain JSON data"
         }), 415
 
-    # Step 2: Extract request payload
     payload = request.get_json()
 
     if not isinstance(payload, dict):
@@ -50,7 +54,6 @@ def receive_webhook():
             "message": "Payload must be a JSON object"
         }), 400
 
-    # Step 3: Extract retry configuration
     payload = payload.copy()
 
     retry_config = {
@@ -61,7 +64,6 @@ def receive_webhook():
         "base_delay": payload.pop("base_delay", 1)
     }
 
-    # Step 4: Validate retry configuration
     failures_before_success = retry_config["failures_before_success"]
     max_retries = retry_config["max_retries"]
     base_delay = retry_config["base_delay"]
@@ -96,9 +98,6 @@ def receive_webhook():
             "message": "base_delay must be a non-negative number"
         }), 400
 
-    # Step 5: Validate webhook payload
-    from src.validator import validate_webhook_payload
-
     is_valid, error_message = validate_webhook_payload(payload)
 
     if not is_valid:
@@ -107,7 +106,6 @@ def receive_webhook():
             "message": error_message
         }), 400
 
-    # Step 6: Request human approval
     event_id = payload["event_id"].strip()
 
     result = approval_manager.request_approval(
@@ -116,18 +114,15 @@ def receive_webhook():
         retry_config
     )
 
-    # Step 7: Handle duplicate approval requests
     if result["message"] == "Approval request already exists":
         return jsonify(result), 409
 
-    # Step 8: Return pending approval response
     return jsonify(result), 202
 
 
 @app.route("/approval/request", methods=["POST"])
 def request_webhook_approval():
 
-    # Check request content type
     if not request.is_json:
         return jsonify({
             "status": "error",
@@ -142,9 +137,6 @@ def request_webhook_approval():
             "message": "Payload must be a JSON object"
         }), 400
 
-    # Validate webhook payload
-    from src.validator import validate_webhook_payload
-
     is_valid, error_message = validate_webhook_payload(payload)
 
     if not is_valid:
@@ -155,7 +147,6 @@ def request_webhook_approval():
 
     event_id = payload["event_id"].strip()
 
-    # Store approval request
     result = approval_manager.request_approval(
         event_id,
         payload
@@ -167,11 +158,9 @@ def request_webhook_approval():
     return jsonify(result), 202
 
 
-
 @app.route("/approval/decide", methods=["POST"])
 def decide_webhook_approval():
 
-    # Check request content type
     if not request.is_json:
         return jsonify({
             "status": "error",
@@ -189,14 +178,12 @@ def decide_webhook_approval():
     event_id = data.get("event_id")
     decision = data.get("decision")
 
-    # Validate event ID
     if not isinstance(event_id, str) or not event_id.strip():
         return jsonify({
             "status": "error",
             "message": "event_id must be a non-empty string"
         }), 400
 
-    # Validate decision
     if decision not in ("approve", "reject"):
         return jsonify({
             "status": "error",
@@ -205,28 +192,23 @@ def decide_webhook_approval():
 
     event_id = event_id.strip()
 
-    # Process approval decision
     if decision == "approve":
         result = approval_manager.approve_event(event_id)
     else:
         result = approval_manager.reject_event(event_id)
 
-    # Handle missing approval request
     if result["status"] == "not_found":
         return jsonify(result), 404
 
-    # Handle repeated decisions
     if result["message"] == "Approval request has already been decided":
         return jsonify(result), 409
 
     return jsonify(result), 200
 
 
-
 @app.route("/approval/process", methods=["POST"])
 def process_approved_webhook():
 
-    # Check request content type
     if not request.is_json:
         return jsonify({
             "status": "error",
@@ -251,8 +233,8 @@ def process_approved_webhook():
 
     event_id = event_id.strip()
 
-    # Check whether approval request exists
-    approval = approval_manager.pending_approvals.get(event_id)
+    # Retrieve approval from SQLite
+    approval = approval_manager.get_approval(event_id)
 
     if approval is None:
         return jsonify({
@@ -260,20 +242,20 @@ def process_approved_webhook():
             "message": "Approval request not found"
         }), 404
 
-    # Only approved events can be processed
     if approval["status"] != "approved":
         return jsonify({
             "status": approval["status"],
             "message": "Only approved events can be processed"
         }), 409
 
-    # Process the approved webhook
+    # Process using the shared SQLite-backed deduplicator
     result = process_webhook(
-    approval["payload"],
-    **approval["retry_config"]
+        approval["payload"],
+        **approval["retry_config"],
+        event_deduplicator=deduplicator
     )
 
-    # Mark event as processed only after successful delivery
+    # Update approval status after successful delivery
     if result["status"] == "success":
         approval_manager.mark_as_processed(event_id)
 
@@ -289,5 +271,3 @@ if __name__ == "__main__":
         port=5000,
         debug=True
     )
-
-

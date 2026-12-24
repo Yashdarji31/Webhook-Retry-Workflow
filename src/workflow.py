@@ -9,7 +9,7 @@ from src.idempotency import EventDeduplicator
 
 logger = logging.getLogger(__name__)
 
-# Shared deduplicator instance
+# Default deduplicator for standalone workflow usage.
 deduplicator = EventDeduplicator()
 
 
@@ -17,12 +17,19 @@ def process_webhook(
     payload,
     failures_before_success=0,
     max_retries=3,
-    base_delay=1
+    base_delay=1,
+    event_deduplicator=None
 ):
     """
     Coordinate validation, transformation, duplicate checking,
     and webhook delivery with automatic retries.
+
+    An optional deduplicator allows the application to share
+    its database instance across components.
     """
+
+    # Use the injected deduplicator or the default instance.
+    active_deduplicator = event_deduplicator or deduplicator
 
     # Step 1: Log incoming webhook
     logger.info("Processing webhook event")
@@ -45,7 +52,7 @@ def process_webhook(
     # Step 3: Check for duplicate events
     event_id = payload["event_id"].strip()
 
-    if deduplicator.is_duplicate(event_id):
+    if active_deduplicator.is_duplicate(event_id):
         logger.warning(
             "Duplicate webhook event rejected: %s",
             event_id
@@ -77,10 +84,11 @@ def process_webhook(
         max_retries=max_retries,
         base_delay=base_delay
     )
-    
+
     # Register event only after successful delivery
     if delivery_result["status"] == "success":
-        deduplicator.mark_as_processed(event_id)
+        active_deduplicator.mark_as_processed(event_id)
+
         logger.info(
             "Webhook event marked as processed: %s",
             event_id

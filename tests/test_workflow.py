@@ -1,7 +1,17 @@
+import pytest
+
 from src.workflow import process_webhook
+from src.idempotency import EventDeduplicator
+from src.database import Database
 
 
-def test_process_valid_webhook():
+@pytest.fixture
+def deduplicator(tmp_path):
+    database = Database(tmp_path / "test_workflow.db")
+    return EventDeduplicator(database)
+
+
+def test_process_valid_webhook(deduplicator):
     payload = {
         "event_id": "EVT-001",
         "event_type": "order.created",
@@ -11,14 +21,17 @@ def test_process_valid_webhook():
         }
     }
 
-    result = process_webhook(payload)
+    result = process_webhook(
+        payload,
+        event_deduplicator=deduplicator
+    )
 
     assert result["status"] == "success"
     assert result["data"]["event_id"] == "EVT-001"
     assert result["data"]["order_id"] == "ORD-101"
 
 
-def test_process_invalid_webhook():
+def test_process_invalid_webhook(deduplicator):
     payload = {
         "event_type": "order.created",
         "data": {
@@ -27,15 +40,17 @@ def test_process_invalid_webhook():
         }
     }
 
-    result = process_webhook(payload)
+    result = process_webhook(
+        payload,
+        event_deduplicator=deduplicator
+    )
 
     assert result["status"] == "failed"
     assert result["data"] is None
     assert result["message"] == "event_id must be a non-empty string"
 
 
-
-def test_workflow_delivery_success_after_retries():
+def test_workflow_delivery_success_after_retries(deduplicator):
     payload = {
         "event_id": "EVT-003",
         "event_type": "order.created",
@@ -49,14 +64,15 @@ def test_workflow_delivery_success_after_retries():
         payload,
         failures_before_success=2,
         max_retries=3,
-        base_delay=0
+        base_delay=0,
+        event_deduplicator=deduplicator
     )
 
     assert result["status"] == "success"
     assert result["delivery"]["attempts"] == 3
 
 
-def test_workflow_delivery_failure():
+def test_workflow_delivery_failure(deduplicator):
     payload = {
         "event_id": "EVT-004",
         "event_type": "order.created",
@@ -70,14 +86,15 @@ def test_workflow_delivery_failure():
         payload,
         failures_before_success=5,
         max_retries=3,
-        base_delay=0
+        base_delay=0,
+        event_deduplicator=deduplicator
     )
 
     assert result["status"] == "failed"
     assert result["delivery"]["attempts"] == 4
 
 
-def test_duplicate_webhook_event_rejected():
+def test_duplicate_webhook_event_rejected(deduplicator):
     payload = {
         "event_id": "EVT-DUPLICATE-001",
         "event_type": "order.created",
@@ -89,12 +106,14 @@ def test_duplicate_webhook_event_rejected():
 
     first_result = process_webhook(
         payload,
-        base_delay=0
+        base_delay=0,
+        event_deduplicator=deduplicator
     )
 
     second_result = process_webhook(
         payload,
-        base_delay=0
+        base_delay=0,
+        event_deduplicator=deduplicator
     )
 
     assert first_result["status"] == "success"
@@ -102,7 +121,7 @@ def test_duplicate_webhook_event_rejected():
     assert second_result["data"] is None
 
 
-def test_invalid_event_does_not_get_registered():
+def test_invalid_event_does_not_get_registered(deduplicator):
     payload = {
         "event_id": "EVT-INVALID-001",
         "event_type": "unsupported.event",
@@ -112,15 +131,21 @@ def test_invalid_event_does_not_get_registered():
         }
     }
 
-    first_result = process_webhook(payload)
-    second_result = process_webhook(payload)
+    first_result = process_webhook(
+        payload,
+        event_deduplicator=deduplicator
+    )
+
+    second_result = process_webhook(
+        payload,
+        event_deduplicator=deduplicator
+    )
 
     assert first_result["status"] == "failed"
     assert second_result["status"] == "failed"
-    
 
 
-def test_failed_delivery_does_not_mark_event_as_processed():
+def test_failed_delivery_does_not_mark_event_as_processed(deduplicator):
     payload = {
         "event_id": "EVT-RETRY-001",
         "event_type": "order.created",
@@ -134,20 +159,22 @@ def test_failed_delivery_does_not_mark_event_as_processed():
         payload,
         failures_before_success=5,
         max_retries=1,
-        base_delay=0
+        base_delay=0,
+        event_deduplicator=deduplicator
     )
 
     second_result = process_webhook(
         payload,
         failures_before_success=0,
-        base_delay=0
+        base_delay=0,
+        event_deduplicator=deduplicator
     )
 
     assert first_result["status"] == "failed"
     assert second_result["status"] == "success"
 
 
-def test_successful_delivery_rejects_duplicate_event():
+def test_successful_delivery_rejects_duplicate_event(deduplicator):
     payload = {
         "event_id": "EVT-DUPLICATE-002",
         "event_type": "order.created",
@@ -159,12 +186,14 @@ def test_successful_delivery_rejects_duplicate_event():
 
     first_result = process_webhook(
         payload,
-        base_delay=0
+        base_delay=0,
+        event_deduplicator=deduplicator
     )
 
     second_result = process_webhook(
         payload,
-        base_delay=0
+        base_delay=0,
+        event_deduplicator=deduplicator
     )
 
     assert first_result["status"] == "success"

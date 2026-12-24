@@ -1,12 +1,23 @@
 import pytest
+import app as app_module
 
-from app import app, approval_manager
+from src.database import Database
+from src.approval import ApprovalManager
+from src.idempotency import EventDeduplicator
 
 @pytest.fixture
-def client():
-    app.config["TESTING"] = True
+def client(tmp_path):
+    # Create an isolated SQLite database for each test.
+    database = Database(tmp_path / "test_app.db")
 
-    with app.test_client() as test_client:
+    # Initialize application components with the same database.
+    app_module.database = database
+    app_module.approval_manager = ApprovalManager(database)
+    app_module.deduplicator = EventDeduplicator(database)
+
+    app_module.app.config["TESTING"] = True
+
+    with app_module.app.test_client() as test_client:
         yield test_client
 
 
@@ -482,7 +493,7 @@ def test_failed_delivery_can_be_attempted_again(client, monkeypatch):
 
     # Approval should remain available after failure
     assert (
-        approval_manager.pending_approvals[event_id]["status"]
+        app_module.approval_manager.get_approval(event_id)["status"]
         == "approved"
     )
 
@@ -497,6 +508,6 @@ def test_failed_delivery_can_be_attempted_again(client, monkeypatch):
 
     # Event should now be marked as processed
     assert (
-        approval_manager.pending_approvals[event_id]["status"]
+        app_module.approval_manager.get_approval(event_id)["status"]
         == "processed"
     )

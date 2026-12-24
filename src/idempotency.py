@@ -1,20 +1,29 @@
-class EventDeduplicator:
-    """
-    Prevent successfully processed webhook events
-    from being processed more than once.
-    """
+from src.database import Database
 
-    def __init__(self):
-        self.processed_event_ids = set()
+
+class EventDeduplicator:
+    def __init__(self, database=None):
+        self.database = database or Database()
 
     def is_duplicate(self, event_id):
-        """
-        Check whether an event has already been processed.
-        """
-        return event_id in self.processed_event_ids
+        with self.database.get_connection() as connection:
+            row = connection.execute(
+                """
+                SELECT 1
+                FROM processed_events
+                WHERE event_id = ?
+                """,
+                (event_id,)
+            ).fetchone()
+
+        return row is not None
 
     def mark_as_processed(self, event_id):
-        """
-        Register an event after successful delivery.
-        """
-        self.processed_event_ids.add(event_id)
+        with self.database.get_connection() as connection:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO processed_events (event_id)
+                VALUES (?)
+                """,
+                (event_id,)
+            )

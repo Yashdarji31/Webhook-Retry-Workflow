@@ -1,111 +1,126 @@
-class ApprovalManager:
-    """
-    Manage human approval for webhook events.
-    """
+import json
 
-    def __init__(self):
-        self.pending_approvals = {}
+from src.database import Database
+
+
+class ApprovalManager:
+    def __init__(self, database=None):
+        self.database = database or Database()
 
     def request_approval(self, event_id, payload, retry_config=None):
-        """
-        Store a webhook event and mark it as pending approval.
-        """
+        existing = self.get_approval(event_id)
 
-        if event_id in self.pending_approvals:
+        if existing:
             return {
                 "event_id": event_id,
-                "status": self.pending_approvals[event_id]["status"],
+                "status": existing["status"],
                 "message": "Approval request already exists"
             }
 
-        self.pending_approvals[event_id] = {
-            "payload": payload,
-            "retry_config": retry_config or {
-                "failures_before_success": 0,
-                "max_retries": 3,
-                "base_delay": 1
-            },
-            "status": "pending"
+        config = retry_config or {
+            "failures_before_success": 0,
+            "max_retries": 3,
+            "base_delay": 1
         }
+
+        with self.database.get_connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO approval_requests
+                (event_id, payload, retry_config, status)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    json.dumps(payload),
+                    json.dumps(config),
+                    "pending"
+                )
+            )
+
         return {
             "event_id": event_id,
             "status": "pending",
             "message": "Approval required before processing"
         }
 
-    def approve_event(self, event_id):
-        """
-        Approve a pending webhook event.
-        """
+    def get_approval(self, event_id):
+        with self.database.get_connection() as connection:
+            row = connection.execute(
+                """
+                SELECT event_id, payload, retry_config, status
+                FROM approval_requests
+                WHERE event_id = ?
+                """,
+                (event_id,)
+            ).fetchone()
 
-        if event_id not in self.pending_approvals:
+        if row is None:
+            return None
+
+        return {
+            "event_id": row["event_id"],
+            "payload": json.loads(row["payload"]),
+            "retry_config": json.loads(row["retry_config"]),
+            "status": row["status"]
+        }
+
+    def _update_status(self, event_id, new_status, allowed_statuses):
+        approval = self.get_approval(event_id)
+
+        if approval is None:
             return {
                 "event_id": event_id,
                 "status": "not_found",
                 "message": "Approval request not found"
             }
 
-        approval = self.pending_approvals[event_id]
-
-        if approval["status"] != "pending":
+        if approval["status"] not in allowed_statuses:
             return {
                 "event_id": event_id,
                 "status": approval["status"],
                 "message": "Approval request has already been decided"
             }
 
-        approval["status"] = "approved"
+        with self.database.get_connection() as connection:
+            connection.execute(
+                """
+                UPDATE approval_requests
+                SET status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE event_id = ?
+                """,
+                (new_status, event_id)
+            )
 
         return {
             "event_id": event_id,
-            "status": "approved",
-            "message": "Webhook event approved successfully"
+            "status": new_status,
+            "message": f"Event {new_status} successfully"
         }
+
+    def approve_event(self, event_id):
+        return self._update_status(
+            event_id,
+            "approved",
+            ["pending"]
+        )
 
     def reject_event(self, event_id):
-        """
-        Reject a pending webhook event.
-        """
+        return self._update_status(
+            event_id,
+            "rejected",
+            ["pending"]
+        )
 
-        if event_id not in self.pending_approvals:
-            return {
-                "event_id": event_id,
-                "status": "not_found",
-                "message": "Approval request not found"
-            }
-
-        approval = self.pending_approvals[event_id]
-
-        if approval["status"] != "pending":
-            return {
-                "event_id": event_id,
-                "status": approval["status"],
-                "message": "Approval request has already been decided"
-            }
-
-        approval["status"] = "rejected"
-
-        return {
-            "event_id": event_id,
-            "status": "rejected",
-            "message": "Webhook event rejected successfully"
-        }
-        
-    
-    
     def mark_as_processed(self, event_id):
-        """
-        Mark an approved webhook event as processed.
-        """
+        approval = self.get_approval(event_id)
 
-        if event_id not in self.pending_approvals:
+        if approval is None:
             return {
                 "event_id": event_id,
                 "status": "not_found",
                 "message": "Approval request not found"
             }
-
-        approval = self.pending_approvals[event_id]
 
         if approval["status"] != "approved":
             return {
@@ -114,11 +129,18 @@ class ApprovalManager:
                 "message": "Only approved events can be processed"
             }
 
-        approval["status"] = "processed"
+        with self.database.get_connection() as connection:
+            connection.execute(
+                """
+                UPDATE approval_requests
+                SET status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE event_id = ?
+                """,
+                ("processed", event_id)
+            )
 
         return {
             "event_id": event_id,
             "status": "processed",
-            "message": "Webhook event processed successfully"
+            "message": "Event processed successfully"
         }
-
