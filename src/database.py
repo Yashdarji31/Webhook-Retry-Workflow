@@ -45,7 +45,7 @@ class Database:
                 )
             """)
 
-            # Check whether the status column already exists.
+            # Read existing table columns.
             columns = connection.execute(
                 "PRAGMA table_info(processed_events)"
             ).fetchall()
@@ -54,10 +54,24 @@ class Database:
                 column["name"] for column in columns
             ]
 
-            # Safely migrate existing databases.
+            # Add status column if missing.
             if "status" not in column_names:
                 connection.execute("""
                     ALTER TABLE processed_events
                     ADD COLUMN status TEXT NOT NULL
                     DEFAULT 'completed'
+                """)
+
+            # Add updated_at column if missing.
+            if "updated_at" not in column_names:
+                connection.execute("""
+                    ALTER TABLE processed_events
+                    ADD COLUMN updated_at TEXT
+                """)
+
+                # Preserve existing records.
+                connection.execute("""
+                    UPDATE processed_events
+                    SET updated_at = processed_at
+                    WHERE updated_at IS NULL
                 """)

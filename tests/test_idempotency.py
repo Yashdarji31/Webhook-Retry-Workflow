@@ -101,3 +101,117 @@ def test_only_one_concurrent_request_can_claim_event(tmp_path):
 
     assert results.count(True) == 1
     assert results.count(False) == 1
+
+
+
+def test_processing_event_cannot_be_reclaimed_before_timeout(deduplicator):
+    event_id = "EVT-STALE-001"
+
+    assert deduplicator.claim_event(event_id) is True
+    assert deduplicator.claim_event(event_id) is False
+
+
+def test_stale_processing_event_can_be_reclaimed(deduplicator):
+    event_id = "EVT-STALE-002"
+
+    assert deduplicator.claim_event(event_id) is True
+
+    # Simulate an event that has been processing for 10 minutes.
+    with deduplicator.database.get_connection() as connection:
+        connection.execute(
+            """
+            UPDATE processed_events
+            SET updated_at = datetime('now', '-10 minutes')
+            WHERE event_id = ?
+            """,
+            (event_id,)
+        )
+
+    assert deduplicator.claim_event(event_id) is True
+
+
+def test_reclaimed_stale_event_cannot_be_claimed_again(deduplicator):
+    event_id = "EVT-STALE-003"
+
+    assert deduplicator.claim_event(event_id) is True
+
+    # Simulate a stale event.
+    with deduplicator.database.get_connection() as connection:
+        connection.execute(
+            """
+            UPDATE processed_events
+            SET updated_at = datetime('now', '-10 minutes')
+            WHERE event_id = ?
+            """,
+            (event_id,)
+        )
+
+    assert deduplicator.claim_event(event_id) is True
+
+    # The timestamp was refreshed, so another claim must fail.
+    assert deduplicator.claim_event(event_id) is False
+
+
+def test_completed_event_cannot_be_reclaimed_after_timeout(deduplicator):
+    event_id = "EVT-STALE-004"
+
+    deduplicator.claim_event(event_id)
+    deduplicator.mark_as_processed(event_id)
+
+    # Simulate an old completed event.
+    with deduplicator.database.get_connection() as connection:
+        connection.execute(
+            """
+            UPDATE processed_events
+            SET updated_at = datetime('now', '-10 minutes')
+            WHERE event_id = ?
+            """,
+            (event_id,)
+        )
+
+    assert deduplicator.claim_event(event_id) is False
+
+
+
+def test_only_one_concurrent_worker_can_reclaim_stale_event(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    db_path = tmp_path / "concurrent_stale_events.db"
+
+    first_deduplicator = EventDeduplicator(
+        Database(db_path),
+        stale_timeout=300
+    )
+
+    second_deduplicator = EventDeduplicator(
+        Database(db_path),
+        stale_timeout=300
+    )
+
+    event_id = "EVT-CONCURRENT-STALE-001"
+
+    # First, claim the event.
+    assert first_deduplicator.claim_event(event_id) is True
+
+    # Make the event stale.
+    with first_deduplicator.database.get_connection() as connection:
+        connection.execute(
+            """
+            UPDATE processed_events
+            SET updated_at = datetime('now', '-10 minutes')
+            WHERE event_id = ?
+            """,
+            (event_id,)
+        )
+
+    # Two workers attempt recovery simultaneously.
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(
+            executor.map(
+                lambda deduplicator: deduplicator.claim_event(event_id),
+                [first_deduplicator, second_deduplicator]
+            )
+        )
+
+    assert results.count(True) == 1
+    assert results.count(False) == 1
