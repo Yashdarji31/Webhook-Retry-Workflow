@@ -21,20 +21,16 @@ def process_webhook(
     event_deduplicator=None
 ):
     """
-    Coordinate validation, transformation, duplicate checking,
+    Coordinate validation, transformation, atomic event claiming,
     and webhook delivery with automatic retries.
-
-    An optional deduplicator allows the application to share
-    its database instance across components.
     """
 
-    # Use the injected deduplicator or the default instance.
     active_deduplicator = event_deduplicator or deduplicator
 
-    # Step 1: Log incoming webhook
+    # Step 1: Log incoming webhook.
     logger.info("Processing webhook event")
 
-    # Step 2: Validate incoming payload
+    # Step 2: Validate incoming payload.
     is_valid, error_message = validate_webhook_payload(payload)
 
     if not is_valid:
@@ -49,10 +45,12 @@ def process_webhook(
             "data": None
         }
 
-    # Step 3: Check for duplicate events
     event_id = payload["event_id"].strip()
 
-    if active_deduplicator.is_duplicate(event_id):
+    # Step 3: Atomically claim the event.
+    claimed = active_deduplicator.claim_event(event_id)
+
+    if not claimed:
         logger.warning(
             "Duplicate webhook event rejected: %s",
             event_id
@@ -60,56 +58,80 @@ def process_webhook(
 
         return {
             "status": "duplicate",
-            "message": "Webhook event has already been processed",
+            "message": "Webhook event has already been processed or is being processed",
             "data": None
         }
 
-    # Step 4: Transform validated payload
-    transformed_data = transform_webhook_payload(payload)
-
-    logger.info(
-        "Webhook transformed successfully: %s",
-        transformed_data["event_id"]
-    )
-
-    # Step 5: Initialize mock external connector
-    connector = MockWebhookConnector(
-        failures_before_success=failures_before_success
-    )
-
-    # Step 6: Deliver webhook with automatic retries
-    delivery_result = execute_with_retry(
-        connector,
-        transformed_data,
-        max_retries=max_retries,
-        base_delay=base_delay
-    )
-
-    # Register event only after successful delivery
-    if delivery_result["status"] == "success":
-        active_deduplicator.mark_as_processed(event_id)
+    # Step 4: Transform validated payload.
+    try:
+        transformed_data = transform_webhook_payload(payload)
 
         logger.info(
-            "Webhook event marked as processed: %s",
+            "Webhook transformed successfully: %s",
+            transformed_data["event_id"]
+        )
+
+        # Step 5: Initialize mock external connector.
+        connector = MockWebhookConnector(
+            failures_before_success=failures_before_success
+        )
+
+        # Step 6: Deliver webhook with automatic retries.
+        delivery_result = execute_with_retry(
+            connector,
+            transformed_data,
+            max_retries=max_retries,
+            base_delay=base_delay
+        )
+
+        # Step 7: Update event lifecycle.
+        if delivery_result["status"] == "success":
+            active_deduplicator.mark_as_processed(event_id)
+
+            logger.info(
+                "Webhook event marked as completed: %s",
+                event_id
+            )
+        else:
+            active_deduplicator.mark_as_failed(event_id)
+
+            logger.error(
+                "Webhook event marked as failed: %s",
+                event_id
+            )
+
+        # Step 8: Log delivery result.
+        if delivery_result["status"] == "success":
+            logger.info(
+                "Webhook delivered successfully after %s attempts",
+                delivery_result["attempts"]
+            )
+        else:
+            logger.error(
+                "Webhook delivery failed after %s attempts",
+                delivery_result["attempts"]
+            )
+
+        # Step 9: Return complete workflow result.
+        return {
+            "status": delivery_result["status"],
+            "message": delivery_result["message"],
+            "data": transformed_data,
+            "delivery": delivery_result
+        }
+
+    except Exception:
+        # Release the event from the processing state by marking
+        # it failed, so its failure can be handled explicitly.
+        active_deduplicator.mark_as_failed(event_id)
+
+        logger.exception(
+            "Unexpected webhook processing error: %s",
             event_id
         )
 
-    # Step 7: Log delivery result
-    if delivery_result["status"] == "success":
-        logger.info(
-            "Webhook delivered successfully after %s attempts",
-            delivery_result["attempts"]
-        )
-    else:
-        logger.error(
-            "Webhook delivery failed after %s attempts",
-            delivery_result["attempts"]
-        )
-
-    # Step 8: Return complete workflow result
-    return {
-        "status": delivery_result["status"],
-        "message": delivery_result["message"],
-        "data": transformed_data,
-        "delivery": delivery_result
-    }
+        return {
+            "status": "failed",
+            "message": "Unexpected error during webhook processing",
+            "data": None
+        }
