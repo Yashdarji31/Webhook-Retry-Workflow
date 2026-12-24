@@ -2,6 +2,7 @@ import pytest
 
 from src.approval import ApprovalManager
 from src.database import Database
+from concurrent.futures import ThreadPoolExecutor
 
 
 @pytest.fixture
@@ -212,3 +213,118 @@ def test_database_reinitialization_preserves_approval(tmp_path):
     assert approval is not None
     assert approval["status"] == "pending"
     assert approval["payload"]["data"]["amount"] == 750
+    
+
+from concurrent.futures import ThreadPoolExecutor
+
+
+def test_concurrent_duplicate_approval_requests(tmp_path):
+    db_path = tmp_path / "concurrent_approval.db"
+
+    manager_one = ApprovalManager(Database(db_path))
+    manager_two = ApprovalManager(Database(db_path))
+
+    def create_approval(manager):
+        return manager.request_approval(
+            "EVT-CONCURRENT-001",
+            {"order_id": "ORD-CONCURRENT-001"}
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(
+            create_approval,
+            [manager_one, manager_two]
+        ))
+
+    messages = [result["message"] for result in results]
+
+    assert messages.count("Approval required before processing") == 1
+    assert messages.count("Approval request already exists") == 1
+
+    approval = manager_one.get_approval("EVT-CONCURRENT-001")
+
+    assert approval is not None
+    assert approval["status"] == "pending"
+
+
+def test_concurrent_approval_and_rejection(tmp_path):
+    db_path = tmp_path / "concurrent_decisions.db"
+
+    manager_one = ApprovalManager(Database(db_path))
+    manager_two = ApprovalManager(Database(db_path))
+
+    manager_one.request_approval(
+        "EVT-CONCURRENT-002",
+        {"order_id": "ORD-CONCURRENT-002"}
+    )
+
+    def approve():
+        return manager_one.approve_event("EVT-CONCURRENT-002")
+
+    def reject():
+        return manager_two.reject_event("EVT-CONCURRENT-002")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(
+            lambda operation: operation(),
+            [approve, reject]
+        ))
+
+    successful_decisions = [
+        result for result in results
+        if result["message"] in (
+            "Event approved successfully",
+            "Event rejected successfully"
+        )
+    ]
+
+    assert len(successful_decisions) == 1
+
+    final_approval = manager_one.get_approval(
+        "EVT-CONCURRENT-002"
+    )
+
+    assert final_approval["status"] in ("approved", "rejected")
+
+
+def test_concurrent_processing_cannot_process_twice(tmp_path):
+    db_path = tmp_path / "concurrent_processing.db"
+
+    manager_one = ApprovalManager(Database(db_path))
+    manager_two = ApprovalManager(Database(db_path))
+
+    manager_one.request_approval(
+        "EVT-CONCURRENT-003",
+        {"order_id": "ORD-CONCURRENT-003"}
+    )
+
+    manager_one.approve_event("EVT-CONCURRENT-003")
+
+    def process_one():
+        return manager_one.mark_as_processed(
+            "EVT-CONCURRENT-003"
+        )
+
+    def process_two():
+        return manager_two.mark_as_processed(
+            "EVT-CONCURRENT-003"
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(
+            lambda operation: operation(),
+            [process_one, process_two]
+        ))
+
+    successful_processing = [
+        result for result in results
+        if result["message"] == "Event processed successfully"
+    ]
+
+    assert len(successful_processing) == 1
+
+    final_approval = manager_one.get_approval(
+        "EVT-CONCURRENT-003"
+    )
+
+    assert final_approval["status"] == "processed"
