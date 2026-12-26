@@ -143,12 +143,40 @@ def execute_with_retry(
         if attempt >= max_retries:
             break
 
+
         calculated_delay = base_delay * (2 ** attempt)
 
-        delay = min(
-            calculated_delay,
-            MAX_RETRY_DELAY
-        )
+        # Use the server-provided retry delay when valid.
+        retry_after = result.get("retry_after")
+
+        try:
+            if retry_after is None or isinstance(retry_after, bool):
+                raise ValueError("Invalid Retry-After value")
+
+            retry_after_delay = float(retry_after)
+
+            if (
+                not math.isfinite(retry_after_delay)
+                or retry_after_delay < 0
+            ):
+                raise ValueError("Invalid Retry-After value")
+
+            delay = min(
+                retry_after_delay,
+                MAX_RETRY_DELAY
+            )
+
+            logger.info(
+                "Using server-provided Retry-After delay"
+            )
+
+        except (TypeError, ValueError, OverflowError):
+            # Fall back to exponential backoff.
+            delay = min(
+                calculated_delay,
+                MAX_RETRY_DELAY
+            )
+
 
         logger.info(
             "Retrying webhook in %s seconds",

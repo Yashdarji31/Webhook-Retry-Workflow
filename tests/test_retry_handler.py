@@ -320,3 +320,139 @@ def test_permanent_connector_exception_stops_retrying(monkeypatch):
     assert result["status"] == "failed"
     assert result["attempts"] == 1
     assert connector.send.call_count == 1
+
+
+
+def test_retry_after_header_delay_is_respected(monkeypatch):
+    connector = Mock()
+
+    connector.send.side_effect = [
+        {
+            "success": False,
+            "message": "Too many requests",
+            "status_code": 429,
+            "retry_after": 5
+        },
+        {
+            "success": True,
+            "message": "Webhook delivered successfully"
+        }
+    ]
+
+    delays = []
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: delays.append(delay)
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-RETRY-AFTER-001"},
+        max_retries=2,
+        base_delay=1
+    )
+
+    assert result["status"] == "success"
+    assert delays == [5]
+
+
+def test_retry_after_delay_is_capped_at_maximum(monkeypatch):
+    connector = Mock()
+
+    connector.send.side_effect = [
+        {
+            "success": False,
+            "message": "Service unavailable",
+            "status_code": 503,
+            "retry_after": 120
+        },
+        {
+            "success": True,
+            "message": "Webhook delivered successfully"
+        }
+    ]
+
+    delays = []
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: delays.append(delay)
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-RETRY-AFTER-002"},
+        max_retries=2,
+        base_delay=1
+    )
+
+    assert result["status"] == "success"
+    assert delays == [60]
+
+
+def test_invalid_retry_after_uses_exponential_backoff(monkeypatch):
+    connector = Mock()
+
+    connector.send.side_effect = [
+        {
+            "success": False,
+            "message": "Service unavailable",
+            "status_code": 503,
+            "retry_after": "invalid"
+        },
+        {
+            "success": True,
+            "message": "Webhook delivered successfully"
+        }
+    ]
+
+    delays = []
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: delays.append(delay)
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-RETRY-AFTER-003"},
+        max_retries=2,
+        base_delay=2
+    )
+
+    assert result["status"] == "success"
+    assert delays == [2]
+
+
+def test_missing_retry_after_uses_exponential_backoff(monkeypatch):
+    connector = Mock()
+
+    connector.send.side_effect = [
+        {
+            "success": False,
+            "message": "Service unavailable",
+            "status_code": 503
+        },
+        {
+            "success": True,
+            "message": "Webhook delivered successfully"
+        }
+    ]
+
+    delays = []
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: delays.append(delay)
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-RETRY-AFTER-004"},
+        max_retries=2,
+        base_delay=2
+    )
+
+    assert result["status"] == "success"
+    assert delays == [2]
