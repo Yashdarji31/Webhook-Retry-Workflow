@@ -237,3 +237,86 @@ def test_connector_exception_does_not_exceed_retry_limit(monkeypatch):
     assert result["status"] == "failed"
     assert result["attempts"] == 2
     assert connector.send.call_count == 2
+
+
+
+def test_permanent_http_error_stops_retrying(monkeypatch):
+    connector = Mock()
+
+    connector.send.return_value = {
+        "success": False,
+        "message": "Unauthorized",
+        "status_code": 401
+    }
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: None
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-PERMANENT-001"},
+        max_retries=3,
+        base_delay=0
+    )
+
+    assert result["status"] == "failed"
+    assert result["attempts"] == 1
+    assert connector.send.call_count == 1
+
+
+def test_transient_http_error_is_retried(monkeypatch):
+    connector = Mock()
+
+    connector.send.side_effect = [
+        {
+            "success": False,
+            "message": "Service unavailable",
+            "status_code": 503
+        },
+        {
+            "success": True,
+            "message": "Webhook delivered successfully"
+        }
+    ]
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: None
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-TRANSIENT-001"},
+        max_retries=2,
+        base_delay=0
+    )
+
+    assert result["status"] == "success"
+    assert result["attempts"] == 2
+    assert connector.send.call_count == 2
+
+
+def test_permanent_connector_exception_stops_retrying(monkeypatch):
+    connector = Mock()
+
+    connector.send.side_effect = PermissionError(
+        "Access denied"
+    )
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: None
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-PERMANENT-002"},
+        max_retries=3,
+        base_delay=0
+    )
+
+    assert result["status"] == "failed"
+    assert result["attempts"] == 1
+    assert connector.send.call_count == 1
