@@ -652,3 +652,282 @@ def test_past_http_date_uses_exponential_backoff(monkeypatch):
     assert result["status"] == "success"
     assert delays == [1]
     assert result["attempts"] == 2
+
+
+def test_empty_retry_after_uses_exponential_backoff(monkeypatch):
+    connector = Mock()
+
+    connector.send.side_effect = [
+        {
+            "success": False,
+            "message": "Service unavailable",
+            "status_code": 503,
+            "retry_after": ""
+        },
+        {
+            "success": True,
+            "message": "Delivered"
+        }
+    ]
+
+    delays = []
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: delays.append(delay)
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-RETRY-AFTER-EMPTY-001"},
+        max_retries=2,
+        base_delay=2
+    )
+
+    assert result["status"] == "success"
+    assert delays == [2]
+    assert result["attempts"] == 2
+
+
+def test_whitespace_retry_after_uses_exponential_backoff(monkeypatch):
+    connector = Mock()
+
+    connector.send.side_effect = [
+        {
+            "success": False,
+            "message": "Service unavailable",
+            "status_code": 503,
+            "retry_after": "   "
+        },
+        {
+            "success": True,
+            "message": "Delivered"
+        }
+    ]
+
+    delays = []
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: delays.append(delay)
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-RETRY-AFTER-SPACE-001"},
+        max_retries=2,
+        base_delay=2
+    )
+
+    assert result["status"] == "success"
+    assert delays == [2]
+    assert result["attempts"] == 2
+
+
+def test_boolean_retry_after_uses_exponential_backoff(monkeypatch):
+    connector = Mock()
+
+    connector.send.side_effect = [
+        {
+            "success": False,
+            "message": "Service unavailable",
+            "status_code": 503,
+            "retry_after": True
+        },
+        {
+            "success": True,
+            "message": "Delivered"
+        }
+    ]
+
+    delays = []
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: delays.append(delay)
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-RETRY-AFTER-BOOL-001"},
+        max_retries=2,
+        base_delay=2
+    )
+
+    assert result["status"] == "success"
+    assert delays == [2]
+    assert result["attempts"] == 2
+
+
+def test_negative_retry_after_uses_exponential_backoff(monkeypatch):
+    connector = Mock()
+
+    connector.send.side_effect = [
+        {
+            "success": False,
+            "message": "Service unavailable",
+            "status_code": 503,
+            "retry_after": -5
+        },
+        {
+            "success": True,
+            "message": "Delivered"
+        }
+    ]
+
+    delays = []
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: delays.append(delay)
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-RETRY-AFTER-NEG-001"},
+        max_retries=2,
+        base_delay=2
+    )
+
+    assert result["status"] == "success"
+    assert delays == [2]
+    assert result["attempts"] == 2
+
+
+def test_nan_retry_after_uses_exponential_backoff(monkeypatch):
+    connector = Mock()
+
+    connector.send.side_effect = [
+        {
+            "success": False,
+            "message": "Service unavailable",
+            "status_code": 503,
+            "retry_after": "nan"
+        },
+        {
+            "success": True,
+            "message": "Delivered"
+        }
+    ]
+
+    delays = []
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: delays.append(delay)
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-RETRY-AFTER-NAN-001"},
+        max_retries=2,
+        base_delay=2
+    )
+
+    assert result["status"] == "success"
+    assert delays == [2]
+    assert result["attempts"] == 2
+
+
+def test_infinite_retry_after_uses_exponential_backoff(monkeypatch):
+    connector = Mock()
+
+    connector.send.side_effect = [
+        {
+            "success": False,
+            "message": "Service unavailable",
+            "status_code": 503,
+            "retry_after": "inf"
+        },
+        {
+            "success": True,
+            "message": "Delivered"
+        }
+    ]
+
+    delays = []
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: delays.append(delay)
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-RETRY-AFTER-INF-001"},
+        max_retries=2,
+        base_delay=2
+    )
+
+    assert result["status"] == "success"
+    assert delays == [2]
+    assert result["attempts"] == 2
+
+def test_huge_retry_after_is_capped_at_maximum(monkeypatch):
+    connector = Mock()
+
+    connector.send.side_effect = [
+        {
+            "success": False,
+            "message": "Service unavailable",
+            "status_code": 503,
+            "retry_after": "1e309"
+        },
+        {
+            "success": True,
+            "message": "Delivered"
+        }
+    ]
+
+    delays = []
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: delays.append(delay)
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-RETRY-AFTER-HUGE-001"},
+        max_retries=2,
+        base_delay=2
+    )
+
+    assert result["status"] == "success"
+    assert delays == [2]
+    assert result["attempts"] == 2
+
+
+def test_dictionary_retry_after_uses_exponential_backoff(monkeypatch):
+    connector = Mock()
+
+    connector.send.side_effect = [
+        {
+            "success": False,
+            "message": "Service unavailable",
+            "status_code": 503,
+            "retry_after": {"delay": 5}
+        },
+        {
+            "success": True,
+            "message": "Delivered"
+        }
+    ]
+
+    delays = []
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: delays.append(delay)
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-RETRY-AFTER-DICT-001"},
+        max_retries=2,
+        base_delay=2
+    )
+
+    assert result["status"] == "success"
+    assert delays == [2]
+    assert result["attempts"] == 2

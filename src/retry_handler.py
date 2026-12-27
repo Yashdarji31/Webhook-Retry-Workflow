@@ -145,10 +145,10 @@ def execute_with_retry(
         if attempt >= max_retries:
             break
 
-
+        # Calculate exponential backoff.
         calculated_delay = base_delay * (2 ** attempt)
 
-               # Use the server-provided Retry-After value when valid.
+        # Use the server-provided Retry-After value when valid.
         retry_after = result.get("retry_after")
 
         try:
@@ -159,9 +159,18 @@ def execute_with_retry(
                 # Support Retry-After values expressed in seconds.
                 retry_after_delay = float(retry_after)
 
-            except (TypeError, ValueError):
-                # Support Retry-After values expressed as HTTP dates.
-                retry_after_date = parsedate_to_datetime(retry_after)
+            except (TypeError, ValueError, OverflowError):
+
+                # Only strings can represent HTTP-date values.
+                if not isinstance(retry_after, str):
+                    raise ValueError(
+                        "Invalid Retry-After data type"
+                    )
+
+                # Support HTTP-date Retry-After values.
+                retry_after_date = parsedate_to_datetime(
+                    retry_after
+                )
 
                 # Treat timezone-naive HTTP dates as UTC.
                 if retry_after_date.tzinfo is None:
@@ -173,12 +182,14 @@ def execute_with_retry(
                     retry_after_date - datetime.now(timezone.utc)
                 ).total_seconds()
 
+            # Reject non-finite and negative delays.
             if (
                 not math.isfinite(retry_after_delay)
                 or retry_after_delay < 0
             ):
                 raise ValueError("Invalid Retry-After value")
 
+            # Enforce maximum retry delay.
             delay = min(
                 retry_after_delay,
                 MAX_RETRY_DELAY
