@@ -456,3 +456,146 @@ def test_missing_retry_after_uses_exponential_backoff(monkeypatch):
 
     assert result["status"] == "success"
     assert delays == [2]
+
+
+
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+
+
+def test_http_date_retry_after_is_supported(monkeypatch):
+    fixed_now = datetime(
+        2026, 12, 27, 12, 0, 0,
+        tzinfo=timezone.utc
+    )
+
+    class FixedDateTime:
+        @staticmethod
+        def now(tz=None):
+            return fixed_now
+
+    monkeypatch.setattr(
+        "src.retry_handler.datetime",
+        FixedDateTime,
+        raising=False
+    )
+
+    connector = Mock()
+
+    connector.send.side_effect = [
+        {
+            "success": False,
+            "message": "Service unavailable",
+            "status_code": 503,
+            "retry_after": format_datetime(
+                fixed_now + timedelta(seconds=15)
+            )
+        },
+        {
+            "success": True,
+            "message": "Delivered"
+        }
+    ]
+
+    delays = []
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: delays.append(delay)
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-HTTP-DATE-001"},
+        max_retries=2,
+        base_delay=1
+    )
+
+    assert result["status"] == "success"
+    assert delays == [15]
+
+
+def test_http_date_retry_after_respects_maximum_delay(monkeypatch):
+    fixed_now = datetime(
+        2026, 12, 27, 12, 0, 0,
+        tzinfo=timezone.utc
+    )
+
+    class FixedDateTime:
+        @staticmethod
+        def now(tz=None):
+            return fixed_now
+
+    monkeypatch.setattr(
+        "src.retry_handler.datetime",
+        FixedDateTime,
+        raising=False
+    )
+
+    connector = Mock()
+
+    connector.send.side_effect = [
+        {
+            "success": False,
+            "message": "Service unavailable",
+            "status_code": 503,
+            "retry_after": format_datetime(
+                fixed_now + timedelta(seconds=120)
+            )
+        },
+        {
+            "success": True,
+            "message": "Delivered"
+        }
+    ]
+
+    delays = []
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: delays.append(delay)
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-HTTP-DATE-002"},
+        max_retries=2,
+        base_delay=1
+    )
+
+    assert result["status"] == "success"
+    assert delays == [60]
+
+
+def test_invalid_http_date_uses_exponential_backoff(monkeypatch):
+    connector = Mock()
+
+    connector.send.side_effect = [
+        {
+            "success": False,
+            "message": "Service unavailable",
+            "status_code": 503,
+            "retry_after": "not-a-valid-http-date"
+        },
+        {
+            "success": True,
+            "message": "Delivered"
+        }
+    ]
+
+    delays = []
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: delays.append(delay)
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-HTTP-DATE-003"},
+        max_retries=2,
+        base_delay=2
+    )
+
+    assert result["status"] == "success"
+    assert delays == [2]

@@ -2,6 +2,8 @@ import time
 import logging
 import math
 
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 logger = logging.getLogger(__name__)
 
@@ -146,14 +148,30 @@ def execute_with_retry(
 
         calculated_delay = base_delay * (2 ** attempt)
 
-        # Use the server-provided retry delay when valid.
+               # Use the server-provided Retry-After value when valid.
         retry_after = result.get("retry_after")
 
         try:
             if retry_after is None or isinstance(retry_after, bool):
                 raise ValueError("Invalid Retry-After value")
 
-            retry_after_delay = float(retry_after)
+            try:
+                # Support Retry-After values expressed in seconds.
+                retry_after_delay = float(retry_after)
+
+            except (TypeError, ValueError):
+                # Support Retry-After values expressed as HTTP dates.
+                retry_after_date = parsedate_to_datetime(retry_after)
+
+                # Treat timezone-naive HTTP dates as UTC.
+                if retry_after_date.tzinfo is None:
+                    retry_after_date = retry_after_date.replace(
+                        tzinfo=timezone.utc
+                    )
+
+                retry_after_delay = (
+                    retry_after_date - datetime.now(timezone.utc)
+                ).total_seconds()
 
             if (
                 not math.isfinite(retry_after_delay)
@@ -171,17 +189,11 @@ def execute_with_retry(
             )
 
         except (TypeError, ValueError, OverflowError):
-            # Fall back to exponential backoff.
+            # Fall back to bounded exponential backoff.
             delay = min(
                 calculated_delay,
                 MAX_RETRY_DELAY
             )
-
-
-        logger.info(
-            "Retrying webhook in %s seconds",
-            delay
-        )
 
         time.sleep(delay)
 
