@@ -599,3 +599,56 @@ def test_invalid_http_date_uses_exponential_backoff(monkeypatch):
 
     assert result["status"] == "success"
     assert delays == [2]
+
+
+def test_past_http_date_uses_exponential_backoff(monkeypatch):
+    fixed_now = datetime(
+        2026, 12, 27, 12, 0, 0,
+        tzinfo=timezone.utc
+    )
+
+    class FixedDateTime:
+        @staticmethod
+        def now(tz=None):
+            return fixed_now
+
+    monkeypatch.setattr(
+        "src.retry_handler.datetime",
+        FixedDateTime,
+        raising=False
+    )
+
+    connector = Mock()
+
+    connector.send.side_effect = [
+        {
+            "success": False,
+            "message": "Service unavailable",
+            "status_code": 503,
+            "retry_after": format_datetime(
+                fixed_now - timedelta(seconds=10)
+            )
+        },
+        {
+            "success": True,
+            "message": "Delivered"
+        }
+    ]
+
+    delays = []
+
+    monkeypatch.setattr(
+        "src.retry_handler.time.sleep",
+        lambda delay: delays.append(delay)
+    )
+
+    result = execute_with_retry(
+        connector,
+        {"event_id": "EVT-HTTP-DATE-004"},
+        max_retries=2,
+        base_delay=1
+    )
+
+    assert result["status"] == "success"
+    assert delays == [1]
+    assert result["attempts"] == 2
