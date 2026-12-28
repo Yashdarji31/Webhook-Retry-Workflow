@@ -81,7 +81,8 @@ def process_webhook(
             connector,
             transformed_data,
             max_retries=max_retries,
-            base_delay=base_delay
+            base_delay=base_delay,
+            event_id=event_id
         )
 
         # Step 7: Update event lifecycle.

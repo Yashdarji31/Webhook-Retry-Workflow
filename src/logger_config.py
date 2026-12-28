@@ -1,4 +1,6 @@
+import json
 import logging
+
 from pathlib import Path
 
 
@@ -15,16 +17,58 @@ LOG_DIR.mkdir(parents=True, exist_ok=True)
 LOG_FILE = LOG_DIR / "workflow.log"
 
 
+class JSONFormatter(logging.Formatter):
+    """
+    Convert logging records into structured JSON.
+    """
+
+    def format(self, record):
+
+        log_data = {
+            "timestamp": self.formatTime(
+                record,
+                "%Y-%m-%d %H:%M:%S"
+            ),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage()
+        }
+
+        optional_fields = [
+            "event_id",
+            "attempt_number",
+            "status_code",
+            "retry_reason",
+            "retry_delay",
+            "final_status"
+        ]
+
+        for field in optional_fields:
+            if hasattr(record, field):
+                log_data[field] = getattr(record, field)
+
+        if record.exc_info:
+            log_data["exception"] = self.formatException(
+                record.exc_info
+            )
+
+        return json.dumps(log_data, ensure_ascii=False)
+
+
 def configure_logger():
     """
-    Configure application logging to save logs into a file.
+    Configure application logging using JSON formatting.
     """
+
+    file_handler = logging.FileHandler(
+        LOG_FILE,
+        encoding="utf-8"
+    )
+
+    file_handler.setFormatter(JSONFormatter())
 
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-        handlers=[
-            logging.FileHandler(LOG_FILE, encoding="utf-8")
-        ],
+        handlers=[file_handler],
         force=True
     )

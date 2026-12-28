@@ -26,7 +26,8 @@ def execute_with_retry(
     connector,
     payload,
     max_retries=3,
-    base_delay=1
+    base_delay=1,
+    event_id=None
 ):
     """
     Execute webhook delivery with bounded exponential backoff.
@@ -63,8 +64,11 @@ def execute_with_retry(
     for attempt in range(max_retries + 1):
 
         logger.info(
-            "Webhook delivery attempt %s",
-            attempt + 1
+            "Webhook delivery attempt",
+            extra={
+                "event_id": event_id,
+                "attempt_number": attempt + 1
+            }
         )
 
         try:
@@ -72,8 +76,12 @@ def execute_with_retry(
 
         except (ConnectionError, TimeoutError) as error:
             logger.warning(
-                "Transient connector exception: %s",
-                error
+                "Transient connector exception",
+                extra={
+                    "event_id": event_id,
+                    "attempt_number": attempt + 1,
+                    "retry_reason": str(error)
+                }
             )
 
             result = {
@@ -85,8 +93,13 @@ def execute_with_retry(
 
         except Exception as error:
             logger.exception(
-                "Permanent connector exception on attempt %s",
-                attempt + 1
+                "Permanent connector exception",
+                extra={
+                    "event_id": event_id,
+                    "attempt_number": attempt + 1,
+                    "retry_reason": str(error),
+                    "final_status": "failed"
+                }
             )
 
             return {
@@ -103,6 +116,15 @@ def execute_with_retry(
 
         # Successful delivery.
         if result.get("success") is True:
+            logger.info(
+                "Webhook delivery completed",
+                extra={
+                    "event_id": event_id,
+                    "attempt_number": attempt + 1,
+                    "final_status": "success"
+                }
+            )
+
             return {
                 "status": "success",
                 "message": "Webhook delivered successfully",
@@ -121,8 +143,17 @@ def execute_with_retry(
         # Stop immediately for permanent failures.
         if not retryable:
             logger.error(
-                "Permanent delivery failure: %s",
-                result.get("message", "Unknown error")
+                "Permanent delivery failure",
+                extra={
+                    "event_id": event_id,
+                    "attempt_number": attempt + 1,
+                    "status_code": status_code,
+                    "retry_reason": result.get(
+                        "message",
+                        "Unknown error"
+                    ),
+                    "final_status": "failed"
+                }
             )
 
             return {
@@ -136,9 +167,16 @@ def execute_with_retry(
             }
 
         logger.warning(
-            "Transient delivery failure on attempt %s: %s",
-            attempt + 1,
-            result.get("message", "Unknown delivery failure")
+            "Transient delivery failure",
+            extra={
+                "event_id": event_id,
+                "attempt_number": attempt + 1,
+                "status_code": status_code,
+                "retry_reason": result.get(
+                    "message",
+                    "Unknown delivery failure"
+                )
+            }
         )
 
         # Stop if retry limit has been reached.
@@ -206,11 +244,25 @@ def execute_with_retry(
                 MAX_RETRY_DELAY
             )
 
+        logger.info(
+            "Scheduling webhook retry",
+            extra={
+                "event_id": event_id,
+                "attempt_number": attempt + 1,
+                "retry_delay": delay,
+                "final_status": "retrying"
+            }
+        )
+
         time.sleep(delay)
 
     logger.error(
-        "Webhook delivery failed after %s attempts",
-        attempt + 1
+        "Webhook delivery failed after maximum retries",
+        extra={
+            "event_id": event_id,
+            "attempt_number": attempt + 1,
+            "final_status": "failed"
+        }
     )
 
     return {
