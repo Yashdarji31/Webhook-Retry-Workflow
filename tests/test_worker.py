@@ -3,6 +3,7 @@ import pytest
 from src.database import Database
 from src.retry_scheduler import RetryScheduler
 from src.worker import WebhookWorker
+from src.approval import ApprovalManager
 
 
 @pytest.fixture
@@ -681,3 +682,47 @@ def test_worker_recovers_stale_jobs(
 
     assert job["status"] == "completed"
     assert job["claimed_at"] is None
+
+def test_worker_marks_approval_processed_after_success(
+    worker,
+    sample_payload
+):
+    """
+    Successful delivery should also update approval status.
+    """
+
+    approval_manager = ApprovalManager(worker.database)
+    worker.approval_manager = approval_manager
+
+    # Create and approve the event.
+    approval_manager.request_approval(
+        "WORKER-001",
+        sample_payload
+    )
+
+    approval_manager.approve_event("WORKER-001")
+
+    # Schedule the persistent retry job.
+    worker.scheduler.schedule_retry(
+        event_id="WORKER-001",
+        payload=sample_payload,
+        retry_config={
+            "failures_before_success": 0,
+            "max_retries": 3,
+            "base_delay": 1
+        },
+        attempt_number=0,
+        max_retries=3,
+        delay=0
+    )
+
+    # Execute the worker.
+    results = worker.run_once()
+
+    # Retrieve both database records.
+    job = worker.scheduler.get_job("WORKER-001")
+    approval = approval_manager.get_approval("WORKER-001")
+
+    assert results[0]["status"] == "completed"
+    assert job["status"] == "completed"
+    assert approval["status"] == "processed"

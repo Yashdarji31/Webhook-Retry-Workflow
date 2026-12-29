@@ -6,7 +6,9 @@ from src.approval import ApprovalManager
 from src.idempotency import EventDeduplicator
 from src.database import Database
 from src.validator import validate_webhook_payload
-
+from src.retry_scheduler import RetryScheduler
+from src.worker import WebhookWorker
+from src.transformer import transform_webhook_payload
 
 app = Flask(__name__)
 
@@ -16,10 +18,18 @@ configure_logger()
 # Initialize one shared database instance
 database = Database()
 
-# Share the database across application components
 approval_manager = ApprovalManager(database)
 deduplicator = EventDeduplicator(database)
 
+# Initialize persistent retry scheduler.
+retry_scheduler = RetryScheduler(database)
+
+# Initialize background worker with shared components.
+worker = WebhookWorker(
+    scheduler=retry_scheduler,
+    database=database,
+    approval_manager=approval_manager
+)
 
 @app.route("/", methods=["GET"])
 def home():
@@ -206,6 +216,7 @@ def decide_webhook_approval():
     return jsonify(result), 200
 
 
+
 @app.route("/approval/process", methods=["POST"])
 def process_approved_webhook():
 
@@ -233,7 +244,7 @@ def process_approved_webhook():
 
     event_id = event_id.strip()
 
-    # Retrieve approval from SQLite
+    # Retrieve approval from SQLite.
     approval = approval_manager.get_approval(event_id)
 
     if approval is None:
@@ -248,21 +259,36 @@ def process_approved_webhook():
             "message": "Only approved events can be processed"
         }), 409
 
-    # Process using the shared SQLite-backed deduplicator
-    result = process_webhook(
-        approval["payload"],
-        **approval["retry_config"],
-        event_deduplicator=deduplicator
+    # Transform the payload before scheduling.
+    transformed_data = transform_webhook_payload(
+        approval["payload"]
     )
 
-    # Update approval status after successful delivery
-    if result["status"] == "success":
-        approval_manager.mark_as_processed(event_id)
+    retry_config = approval["retry_config"]
 
-    if result["status"] == "failed":
-        return jsonify(result), 400
+    # Schedule the webhook for background processing.
+    result = retry_scheduler.schedule_retry(
+        event_id=event_id,
+        payload=transformed_data,
+        retry_config=retry_config,
+        attempt_number=0,
+        max_retries=retry_config["max_retries"],
+        delay=0
+    )
 
-    return jsonify(result), 200
+    # Prevent duplicate scheduling.
+    if result["status"] == "already_exists":
+        return jsonify({
+            "status": "already_queued",
+            "event_id": event_id,
+            "message": "A retry job already exists for this event"
+        }), 409
+
+    return jsonify({
+        "status": "queued",
+        "event_id": event_id,
+        "message": "Webhook queued for background processing"
+    }), 202
 
 
 if __name__ == "__main__":

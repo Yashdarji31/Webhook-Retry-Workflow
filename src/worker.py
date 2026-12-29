@@ -21,13 +21,15 @@ class WebhookWorker:
     def __init__(
         self,
         scheduler=None,
-        database=None
+        database=None,
+        approval_manager=None
     ):
         self.database = database or Database()
 
         self.scheduler = scheduler or RetryScheduler(
             self.database
         )
+        self.approval_manager = approval_manager
 
     def process_job(self, job):
         """
@@ -83,6 +85,21 @@ class WebhookWorker:
                     "Retry job completed successfully",
                     extra={"event_id": event_id}
                 )
+            
+                # Update approval status after successful delivery.
+                if self.approval_manager is not None:
+                    approval_result = self.approval_manager.mark_as_processed(
+                        event_id
+                    )
+            
+                    if approval_result["status"] != "processed":
+                        logger.warning(
+                            "Could not update approval status",
+                            extra={
+                                "event_id": event_id,
+                                "approval_status": approval_result["status"]
+                            }
+                        )
 
             return {
                 "event_id": event_id,

@@ -4,16 +4,27 @@ import app as app_module
 from src.database import Database
 from src.approval import ApprovalManager
 from src.idempotency import EventDeduplicator
+from src.retry_scheduler import RetryScheduler
+from src.worker import WebhookWorker
+
 
 @pytest.fixture
 def client(tmp_path):
-    # Create an isolated SQLite database for each test.
     database = Database(tmp_path / "test_app.db")
 
-    # Initialize application components with the same database.
     app_module.database = database
     app_module.approval_manager = ApprovalManager(database)
     app_module.deduplicator = EventDeduplicator(database)
+
+    # Initialize scheduler using the test database.
+    app_module.retry_scheduler = RetryScheduler(database)
+
+    # Initialize worker using shared test components.
+    app_module.worker = WebhookWorker(
+        scheduler=app_module.retry_scheduler,
+        database=database,
+        approval_manager=app_module.approval_manager
+    )
 
     app_module.app.config["TESTING"] = True
 
@@ -125,7 +136,6 @@ def test_webhook_endpoint_retry_success(client):
     }
 
     response = client.post("/webhook", json=payload)
-
     assert response.status_code == 202
 
     approval_response = client.post(
@@ -143,8 +153,23 @@ def test_webhook_endpoint_retry_success(client):
         json={"event_id": "API-EVT-RETRY-001"}
     )
 
-    assert process_response.status_code == 200
-    assert process_response.json["status"] == "success"
+    assert process_response.status_code == 202
+    assert process_response.json["status"] == "queued"
+
+    # Run the background worker for three delivery attempts.
+    for _ in range(3):
+        app_module.worker.run_once()
+
+    job = app_module.retry_scheduler.get_job(
+        "API-EVT-RETRY-001"
+    )
+
+    approval = app_module.approval_manager.get_approval(
+        "API-EVT-RETRY-001"
+    )
+
+    assert job["status"] == "completed"
+    assert approval["status"] == "processed"
 
 
 def test_webhook_endpoint_retry_failure(client):
@@ -161,7 +186,6 @@ def test_webhook_endpoint_retry_failure(client):
     }
 
     response = client.post("/webhook", json=payload)
-
     assert response.status_code == 202
 
     approval_response = client.post(
@@ -179,8 +203,25 @@ def test_webhook_endpoint_retry_failure(client):
         json={"event_id": "API-EVT-RETRY-002"}
     )
 
-    assert process_response.status_code == 400
-    assert process_response.json["status"] == "failed"
+    assert process_response.status_code == 202
+    assert process_response.json["status"] == "queued"
+
+    # Initial attempt plus two retries.
+    for _ in range(3):
+        app_module.worker.run_once()
+
+    job = app_module.retry_scheduler.get_job(
+        "API-EVT-RETRY-002"
+    )
+
+    approval = app_module.approval_manager.get_approval(
+        "API-EVT-RETRY-002"
+    )
+
+    assert job["status"] == "failed"
+
+    # Failed delivery does not mark approval as processed.
+    assert approval["status"] == "approved"
 
 
 def test_webhook_endpoint_negative_max_retries(client):
@@ -372,18 +413,28 @@ def test_approval_process_approved_event(client):
         json={"event_id": "APP-API-008"}
     )
 
-    assert response.status_code == 200
-    assert response.json["status"] == "success"
+    assert response.status_code == 202
+    assert response.json["status"] == "queued"
+
+    job = app_module.retry_scheduler.get_job("APP-API-008")
+
+    assert job is not None
+    assert job["status"] == "scheduled"
+
+    # Execute the queued job.
+    app_module.worker.run_once()
+
+    approval = app_module.approval_manager.get_approval("APP-API-008")
+
+    assert approval["status"] == "processed"
 
 
 def test_rejected_event_cannot_be_processed(client):
     payload = create_approval_payload("order-rejected-001")
 
-    # Submit webhook
     submit_response = client.post("/webhook", json=payload)
     assert submit_response.status_code == 202
 
-    # Reject the event
     decision_response = client.post(
         "/approval/decide",
         json={
@@ -391,10 +442,10 @@ def test_rejected_event_cannot_be_processed(client):
             "decision": "reject"
         }
     )
+
     assert decision_response.status_code == 200
     assert decision_response.json["status"] == "rejected"
 
-    # Attempt to process rejected event
     process_response = client.post(
         "/approval/process",
         json={"event_id": "order-rejected-001"}
@@ -407,11 +458,9 @@ def test_rejected_event_cannot_be_processed(client):
 def test_processed_event_cannot_be_processed_twice(client):
     payload = create_approval_payload("order-processed-001")
 
-    # Submit webhook
     submit_response = client.post("/webhook", json=payload)
     assert submit_response.status_code == 202
 
-    # Approve the event
     decision_response = client.post(
         "/approval/decide",
         json={
@@ -419,18 +468,28 @@ def test_processed_event_cannot_be_processed_twice(client):
             "decision": "approve"
         }
     )
+
     assert decision_response.status_code == 200
 
-    # Process the event successfully
+    # Queue the event for background processing.
     first_response = client.post(
         "/approval/process",
         json={"event_id": "order-processed-001"}
     )
 
-    assert first_response.status_code == 200
-    assert first_response.json["status"] == "success"
+    assert first_response.status_code == 202
+    assert first_response.json["status"] == "queued"
 
-    # Attempt to process the same event again
+    # Complete the job.
+    app_module.worker.run_once()
+
+    approval = app_module.approval_manager.get_approval(
+        "order-processed-001"
+    )
+
+    assert approval["status"] == "processed"
+
+    # A processed event cannot be queued again.
     second_response = client.post(
         "/approval/process",
         json={"event_id": "order-processed-001"}
@@ -440,17 +499,20 @@ def test_processed_event_cannot_be_processed_twice(client):
     assert second_response.json["status"] == "processed"
 
 
-def test_failed_delivery_can_be_attempted_again(client, monkeypatch):
+def test_failed_delivery_retries_until_success(client):
     event_id = "test-recovery-event"
 
-    # Create approval request
-    response = client.post(
-        "/webhook",
-        json=create_approval_payload(event_id)
-    )
+    payload = create_approval_payload(event_id)
+
+    payload["failures_before_success"] = 1
+    payload["max_retries"] = 1
+    payload["base_delay"] = 0
+
+    # Submit webhook.
+    response = client.post("/webhook", json=payload)
     assert response.status_code == 202
 
-    # Approve event
+    # Approve event.
     response = client.post(
         "/approval/decide",
         json={
@@ -458,56 +520,33 @@ def test_failed_delivery_can_be_attempted_again(client, monkeypatch):
             "decision": "approve"
         }
     )
+
     assert response.status_code == 200
 
-    # Simulate first delivery failure, then success
-    results = [
-        {
-            "status": "failed",
-            "message": "Temporary delivery failure",
-            "data": None
-        },
-        {
-            "status": "success",
-            "message": "Webhook delivered successfully",
-            "data": {"event_id": event_id}
-        }
-    ]
-
-    def mock_process_webhook(payload, **kwargs):
-        return results.pop(0)
-
-    monkeypatch.setattr(
-        "app.process_webhook",
-        mock_process_webhook
-    )
-
-    # First processing attempt should fail
+    # Queue the webhook.
     response = client.post(
         "/approval/process",
         json={"event_id": event_id}
     )
 
-    assert response.status_code == 400
-    assert response.json["status"] == "failed"
+    assert response.status_code == 202
+    assert response.json["status"] == "queued"
 
-    # Approval should remain available after failure
-    assert (
-        app_module.approval_manager.get_approval(event_id)["status"]
-        == "approved"
-    )
+    # First attempt fails and schedules a retry.
+    first_results = app_module.worker.run_once()
 
-    # Second processing attempt should succeed
-    response = client.post(
-        "/approval/process",
-        json={"event_id": event_id}
-    )
+    assert first_results[0]["status"] == "scheduled"
 
-    assert response.status_code == 200
-    assert response.json["status"] == "success"
+    job = app_module.retry_scheduler.get_job(event_id)
+    assert job["status"] == "scheduled"
 
-    # Event should now be marked as processed
-    assert (
-        app_module.approval_manager.get_approval(event_id)["status"]
-        == "processed"
-    )
+    # Second attempt succeeds.
+    second_results = app_module.worker.run_once()
+
+    assert second_results[0]["status"] == "completed"
+
+    job = app_module.retry_scheduler.get_job(event_id)
+    approval = app_module.approval_manager.get_approval(event_id)
+
+    assert job["status"] == "completed"
+    assert approval["status"] == "processed"
