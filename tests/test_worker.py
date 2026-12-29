@@ -1,0 +1,683 @@
+import pytest
+
+from src.database import Database
+from src.retry_scheduler import RetryScheduler
+from src.worker import WebhookWorker
+
+
+@pytest.fixture
+def worker(tmp_path):
+    """
+    Create a worker with an isolated temporary SQLite database.
+    """
+
+    database_path = tmp_path / "test_worker.db"
+    database = Database(db_path=database_path)
+
+    scheduler = RetryScheduler(database=database)
+
+    return WebhookWorker(
+        scheduler=scheduler,
+        database=database
+    )
+
+
+@pytest.fixture
+def sample_payload():
+    return {
+        "event_id": "WORKER-001",
+        "customer": "Yash",
+        "processed": True
+    }
+
+
+def test_worker_completes_successful_job(
+    worker,
+    sample_payload
+):
+    """
+    A successful delivery should complete the retry job.
+    """
+
+    worker.scheduler.schedule_retry(
+        event_id="WORKER-001",
+        payload=sample_payload,
+        retry_config={
+            "failures_before_success": 0,
+            "max_retries": 3,
+            "base_delay": 1
+        },
+        attempt_number=0,
+        max_retries=3,
+        delay=0
+    )
+
+    results = worker.run_once()
+
+    job = worker.scheduler.get_job("WORKER-001")
+
+    assert len(results) == 1
+    assert results[0]["status"] == "completed"
+
+    assert job["status"] == "completed"
+    assert job["attempt_number"] == 0
+
+
+
+def test_worker_reschedules_temporary_failure(
+    worker,
+    sample_payload
+):
+    """
+    A temporary failure should schedule another attempt.
+    """
+
+    worker.scheduler.schedule_retry(
+        event_id="WORKER-002",
+        payload={
+            **sample_payload,
+            "event_id": "WORKER-002"
+        },
+        retry_config={
+            "failures_before_success": 1,
+            "max_retries": 3,
+            "base_delay": 1
+        },
+        attempt_number=0,
+        max_retries=3,
+        delay=0
+    )
+
+    results = worker.run_once()
+
+    job = worker.scheduler.get_job("WORKER-002")
+
+    assert len(results) == 1
+    assert results[0]["status"] == "scheduled"
+
+    assert job["status"] == "scheduled"
+    assert job["attempt_number"] == 1
+    assert job["last_error"] is not None
+    assert job["claimed_at"] is None
+
+
+
+def test_worker_fails_when_retry_limit_is_exhausted(
+    worker,
+    sample_payload
+):
+    """
+    A temporary failure should become permanent
+    when the retry limit is exhausted.
+    """
+
+    worker.scheduler.schedule_retry(
+        event_id="WORKER-003",
+        payload={
+            **sample_payload,
+            "event_id": "WORKER-003"
+        },
+        retry_config={
+            "failures_before_success": 5,
+            "max_retries": 0,
+            "base_delay": 1
+        },
+        attempt_number=0,
+        max_retries=0,
+        delay=0
+    )
+
+    results = worker.run_once()
+
+    job = worker.scheduler.get_job("WORKER-003")
+
+    assert len(results) == 1
+    assert results[0]["status"] == "failed"
+
+    assert job["status"] == "failed"
+    assert "Maximum retry attempts exhausted" in job["last_error"]
+
+
+def test_worker_processes_multiple_jobs(
+    worker,
+    sample_payload
+):
+    """
+    The worker should process all claimed due jobs.
+    """
+
+    for event_id in ["WORKER-004", "WORKER-005"]:
+        worker.scheduler.schedule_retry(
+            event_id=event_id,
+            payload={
+                **sample_payload,
+                "event_id": event_id
+            },
+            retry_config={
+                "failures_before_success": 0,
+                "max_retries": 3,
+                "base_delay": 1
+            },
+            attempt_number=0,
+            max_retries=3,
+            delay=0
+        )
+
+    results = worker.run_once(limit=2)
+
+    assert len(results) == 2
+
+    assert all(
+        result["status"] == "completed"
+        for result in results
+    )
+
+    for event_id in ["WORKER-004", "WORKER-005"]:
+        job = worker.scheduler.get_job(event_id)
+        assert job["status"] == "completed"
+
+
+def test_worker_does_not_process_completed_job_again(
+    worker,
+    sample_payload
+):
+    """
+    A completed job must not be claimed or processed again.
+    """
+
+    worker.scheduler.schedule_retry(
+        event_id="WORKER-006",
+        payload={
+            **sample_payload,
+            "event_id": "WORKER-006"
+        },
+        retry_config={
+            "failures_before_success": 0,
+            "max_retries": 3,
+            "base_delay": 1
+        },
+        attempt_number=0,
+        max_retries=3,
+        delay=0
+    )
+
+    first_results = worker.run_once()
+    second_results = worker.run_once()
+
+    assert len(first_results) == 1
+    assert first_results[0]["status"] == "completed"
+
+    assert second_results == []
+
+    job = worker.scheduler.get_job("WORKER-006")
+    assert job["status"] == "completed"
+
+
+def test_worker_restores_previous_attempt_count(
+    worker,
+    sample_payload
+):
+    """
+    The worker should continue from the persisted attempt count.
+    """
+
+    worker.scheduler.schedule_retry(
+        event_id="WORKER-007",
+        payload={
+            **sample_payload,
+            "event_id": "WORKER-007"
+        },
+        retry_config={
+            "failures_before_success": 2,
+            "max_retries": 3,
+            "base_delay": 1
+        },
+        attempt_number=1,
+        max_retries=3,
+        delay=0
+    )
+
+    results = worker.run_once()
+
+    job = worker.scheduler.get_job("WORKER-007")
+
+    assert len(results) == 1
+    assert results[0]["status"] == "scheduled"
+
+    # The worker should continue with attempt number 2.
+    assert results[0]["attempt_number"] == 2
+    assert job["attempt_number"] == 2
+    assert job["status"] == "scheduled"
+
+
+def test_worker_does_not_retry_permanent_failure(
+    worker,
+    sample_payload,
+    monkeypatch
+):
+    """
+    Permanent delivery failures should mark the job as failed
+    without scheduling another retry.
+    """
+
+    from src import worker as worker_module
+
+    def simulate_permanent_failure(**kwargs):
+        return {
+            "status": "failed",
+            "message": "Invalid destination URL",
+            "attempts": 1,
+            "result": None
+        }
+
+    monkeypatch.setattr(
+        worker_module,
+        "execute_single_attempt",
+        simulate_permanent_failure
+    )
+
+    worker.scheduler.schedule_retry(
+        event_id="WORKER-008",
+        payload={
+            **sample_payload,
+            "event_id": "WORKER-008"
+        },
+        retry_config={
+            "failures_before_success": 0,
+            "max_retries": 3,
+            "base_delay": 1
+        },
+        attempt_number=0,
+        max_retries=3,
+        delay=0
+    )
+
+    results = worker.run_once()
+
+    job = worker.scheduler.get_job("WORKER-008")
+
+    assert len(results) == 1
+    assert results[0]["status"] == "failed"
+
+    assert job["status"] == "failed"
+    assert job["last_error"] == "Invalid destination URL"
+
+
+def test_worker_handles_unexpected_processing_exception(
+    worker,
+    sample_payload,
+    monkeypatch
+):
+    """
+    An unexpected processing exception should not crash
+    the worker or leave the job stuck in processing.
+    """
+
+    def simulate_unexpected_error(**kwargs):
+        raise RuntimeError("Unexpected connector error")
+
+    monkeypatch.setattr(
+        "src.worker.execute_single_attempt",
+        simulate_unexpected_error
+    )
+
+    worker.scheduler.schedule_retry(
+        event_id="WORKER-009",
+        payload={
+            **sample_payload,
+            "event_id": "WORKER-009"
+        },
+        retry_config={
+            "failures_before_success": 0,
+            "max_retries": 3,
+            "base_delay": 1
+        },
+        attempt_number=0,
+        max_retries=3,
+        delay=0
+    )
+
+    results = worker.run_once()
+
+    job = worker.scheduler.get_job("WORKER-009")
+
+    assert len(results) == 1
+    assert results[0]["status"] == "failed"
+
+    assert job["status"] == "failed"
+    assert job["last_error"] == (
+        "Unexpected worker processing error"
+    )
+    assert job["claimed_at"] is None
+
+
+def test_worker_respects_batch_limit(
+    worker,
+    sample_payload
+):
+    """
+    The worker should process no more than the requested
+    number of jobs in one cycle.
+    """
+
+    event_ids = [
+        "WORKER-010",
+        "WORKER-011",
+        "WORKER-012"
+    ]
+
+    for event_id in event_ids:
+        worker.scheduler.schedule_retry(
+            event_id=event_id,
+            payload={
+                **sample_payload,
+                "event_id": event_id
+            },
+            retry_config={
+                "failures_before_success": 0,
+                "max_retries": 3,
+                "base_delay": 1
+            },
+            attempt_number=0,
+            max_retries=3,
+            delay=0
+        )
+
+    first_results = worker.run_once(limit=2)
+
+    assert len(first_results) == 2
+
+    second_results = worker.run_once(limit=2)
+
+    assert len(second_results) == 1
+
+    for event_id in event_ids:
+        job = worker.scheduler.get_job(event_id)
+        assert job["status"] == "completed"
+
+
+def test_worker_does_not_process_future_jobs(
+    worker,
+    sample_payload
+):
+    """
+    Jobs scheduled for the future must not be processed early.
+    """
+
+    worker.scheduler.schedule_retry(
+        event_id="WORKER-013",
+        payload={
+            **sample_payload,
+            "event_id": "WORKER-013"
+        },
+        retry_config={
+            "failures_before_success": 0,
+            "max_retries": 3,
+            "base_delay": 1
+        },
+        attempt_number=0,
+        max_retries=3,
+        delay=3600
+    )
+
+    results = worker.run_once()
+
+    job = worker.scheduler.get_job("WORKER-013")
+
+    assert results == []
+    assert job["status"] == "scheduled"
+    assert job["attempt_number"] == 0
+
+
+def test_worker_uses_exponential_backoff(
+    worker,
+    sample_payload
+):
+    """
+    Retry delay should increase exponentially
+    after each temporary failure.
+    """
+
+    worker.scheduler.schedule_retry(
+        event_id="WORKER-014",
+        payload={
+            **sample_payload,
+            "event_id": "WORKER-014"
+        },
+        retry_config={
+            "failures_before_success": 3,
+            "max_retries": 3,
+            "base_delay": 2
+        },
+        attempt_number=0,
+        max_retries=3,
+        delay=0
+    )
+
+    results = worker.run_once()
+
+    job = worker.scheduler.get_job("WORKER-014")
+
+    assert results[0]["status"] == "scheduled"
+
+    # First retry: 2 seconds.
+    assert results[0]["retry_delay"] == 2
+
+    assert job["attempt_number"] == 1
+    assert job["status"] == "scheduled"
+
+
+def test_worker_respects_maximum_retry_delay(
+    worker,
+    sample_payload
+):
+    """
+    Exponential backoff must never exceed the configured
+    maximum retry delay.
+    """
+
+    worker.scheduler.schedule_retry(
+        event_id="WORKER-015",
+        payload={
+            **sample_payload,
+            "event_id": "WORKER-015"
+        },
+        retry_config={
+            "failures_before_success": 5,
+            "max_retries": 3,
+            "base_delay": 60
+        },
+        attempt_number=0,
+        max_retries=3,
+        delay=0
+    )
+
+    results = worker.run_once()
+
+    assert len(results) == 1
+    assert results[0]["status"] == "scheduled"
+
+    # Maximum permitted delay is 60 seconds.
+    assert results[0]["retry_delay"] == 60
+
+    job = worker.scheduler.get_job("WORKER-015")
+
+    assert job["attempt_number"] == 1
+    assert job["status"] == "scheduled"
+
+
+def test_worker_respects_retry_after(
+    worker,
+    sample_payload,
+    monkeypatch
+):
+    """
+    The worker should use Retry-After when supplied
+    by the external service.
+    """
+
+    from src import worker as worker_module
+
+    def simulate_retry_after(**kwargs):
+        return {
+            "status": "retry",
+            "message": "Rate limit exceeded",
+            "attempts": 1,
+            "result": {
+                "success": False,
+                "status_code": 429,
+                "retry_after": 10
+            }
+        }
+
+    monkeypatch.setattr(
+        worker_module,
+        "execute_single_attempt",
+        simulate_retry_after
+    )
+
+    worker.scheduler.schedule_retry(
+        event_id="WORKER-016",
+        payload={
+            **sample_payload,
+            "event_id": "WORKER-016"
+        },
+        retry_config={
+            "failures_before_success": 5,
+            "max_retries": 3,
+            "base_delay": 2
+        },
+        attempt_number=0,
+        max_retries=3,
+        delay=0
+    )
+
+    results = worker.run_once()
+
+    assert len(results) == 1
+    assert results[0]["status"] == "scheduled"
+
+    # Retry-After takes precedence over exponential backoff.
+    assert results[0]["retry_delay"] == 10
+
+    job = worker.scheduler.get_job("WORKER-016")
+
+    assert job["attempt_number"] == 1
+    assert job["status"] == "scheduled"
+
+
+def test_worker_caps_retry_after_delay(
+    worker,
+    sample_payload,
+    monkeypatch
+):
+    """
+    Retry-After values must not exceed MAX_RETRY_DELAY.
+    """
+
+    from src import worker as worker_module
+
+    def simulate_large_retry_after(**kwargs):
+        return {
+            "status": "retry",
+            "message": "Rate limit exceeded",
+            "attempts": 1,
+            "result": {
+                "success": False,
+                "status_code": 429,
+                "retry_after": 500
+            }
+        }
+
+    monkeypatch.setattr(
+        worker_module,
+        "execute_single_attempt",
+        simulate_large_retry_after
+    )
+
+    worker.scheduler.schedule_retry(
+        event_id="WORKER-017",
+        payload={
+            **sample_payload,
+            "event_id": "WORKER-017"
+        },
+        retry_config={
+            "failures_before_success": 5,
+            "max_retries": 3,
+            "base_delay": 2
+        },
+        attempt_number=0,
+        max_retries=3,
+        delay=0
+    )
+
+    results = worker.run_once()
+
+    assert len(results) == 1
+    assert results[0]["status"] == "scheduled"
+
+    assert results[0]["retry_delay"] == 60
+
+    job = worker.scheduler.get_job("WORKER-017")
+
+    assert job["status"] == "scheduled"
+    assert job["attempt_number"] == 1
+
+
+def test_worker_recovers_stale_jobs(
+    worker,
+    sample_payload
+):
+    """
+    The worker should recover jobs left in processing
+    after a worker crash.
+    """
+
+    from datetime import datetime, timedelta, timezone
+
+    worker.scheduler.schedule_retry(
+        event_id="WORKER-018",
+        payload={
+            **sample_payload,
+            "event_id": "WORKER-018"
+        },
+        retry_config={
+            "failures_before_success": 0,
+            "max_retries": 3,
+            "base_delay": 1
+        },
+        attempt_number=0,
+        max_retries=3,
+        delay=0
+    )
+
+    # Claim the job, simulating a worker that crashes.
+    claimed_jobs = worker.scheduler.claim_due_jobs()
+
+    assert len(claimed_jobs) == 1
+
+    # Simulate an expired worker lease.
+    stale_time = (
+        datetime.now(timezone.utc) - timedelta(minutes=10)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+
+    with worker.database.get_connection() as connection:
+        connection.execute(
+            """
+            UPDATE retry_jobs
+            SET claimed_at = ?
+            WHERE event_id = ?
+            """,
+            (stale_time, "WORKER-018")
+        )
+
+    # The worker should recover the stale job and process it.
+    results = worker.run_once()
+
+    job = worker.scheduler.get_job("WORKER-018")
+
+    assert len(results) == 1
+    assert results[0]["status"] == "completed"
+
+    assert job["status"] == "completed"
+    assert job["claimed_at"] is None

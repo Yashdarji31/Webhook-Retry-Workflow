@@ -1,9 +1,15 @@
 class MockWebhookConnector:
     """
     Simulates an external webhook service.
+
+    Supports restoring the attempt count when a worker restarts.
     """
 
-    def __init__(self, failures_before_success=0):
+    def __init__(
+        self,
+        failures_before_success=0,
+        initial_attempt_count=0
+    ):
 
         if (
             isinstance(failures_before_success, bool)
@@ -14,8 +20,17 @@ class MockWebhookConnector:
                 "failures_before_success must be a non-negative integer"
             )
 
+        if (
+            isinstance(initial_attempt_count, bool)
+            or not isinstance(initial_attempt_count, int)
+            or initial_attempt_count < 0
+        ):
+            raise ValueError(
+                "initial_attempt_count must be a non-negative integer"
+            )
+
         self.failures_before_success = failures_before_success
-        self.attempt_count = 0
+        self.attempt_count = initial_attempt_count
 
     def send(self, payload):
         """

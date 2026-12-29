@@ -1,5 +1,9 @@
 from src.mock_connector import MockWebhookConnector
-from src.retry_handler import execute_with_retry
+from src.retry_handler import (
+    execute_with_retry,
+    execute_single_attempt,
+    calculate_retry_delay
+)
 from unittest.mock import Mock
 
 import pytest
@@ -931,3 +935,214 @@ def test_dictionary_retry_after_uses_exponential_backoff(monkeypatch):
     assert result["status"] == "success"
     assert delays == [2]
     assert result["attempts"] == 2
+
+
+
+# --------------------------------------------------
+# Tests for execute_single_attempt()
+# --------------------------------------------------
+
+
+def test_single_attempt_success():
+    connector = Mock()
+    connector.send.return_value = {
+        "success": True,
+        "message": "Delivered"
+    }
+
+    result = execute_single_attempt(
+        connector,
+        {"event_id": "SINGLE-001"},
+        event_id="SINGLE-001",
+        attempt_number=1
+    )
+
+    assert result["status"] == "success"
+    assert result["attempts"] == 1
+    assert connector.send.call_count == 1
+
+
+def test_single_attempt_transient_failure():
+    connector = Mock()
+    connector.send.return_value = {
+        "success": False,
+        "message": "Service unavailable",
+        "status_code": 503
+    }
+
+    result = execute_single_attempt(
+        connector,
+        {"event_id": "SINGLE-002"},
+        event_id="SINGLE-002"
+    )
+
+    assert result["status"] == "retry"
+    assert result["attempts"] == 1
+    assert connector.send.call_count == 1
+
+
+def test_single_attempt_permanent_http_failure():
+    connector = Mock()
+    connector.send.return_value = {
+        "success": False,
+        "message": "Unauthorized",
+        "status_code": 401
+    }
+
+    result = execute_single_attempt(
+        connector,
+        {"event_id": "SINGLE-003"}
+    )
+
+    assert result["status"] == "failed"
+    assert result["attempts"] == 1
+    assert connector.send.call_count == 1
+
+
+def test_single_attempt_connection_error():
+    connector = Mock()
+    connector.send.side_effect = ConnectionError(
+        "Network unavailable"
+    )
+
+    result = execute_single_attempt(
+        connector,
+        {"event_id": "SINGLE-004"}
+    )
+
+    assert result["status"] == "retry"
+    assert result["result"]["error_type"] == "ConnectionError"
+    assert connector.send.call_count == 1
+
+
+def test_single_attempt_timeout_error():
+    connector = Mock()
+    connector.send.side_effect = TimeoutError(
+        "Request timed out"
+    )
+
+    result = execute_single_attempt(
+        connector,
+        {"event_id": "SINGLE-005"}
+    )
+
+    assert result["status"] == "retry"
+    assert result["result"]["error_type"] == "TimeoutError"
+    assert connector.send.call_count == 1
+
+
+def test_single_attempt_permanent_exception():
+    connector = Mock()
+    connector.send.side_effect = PermissionError(
+        "Access denied"
+    )
+
+    result = execute_single_attempt(
+        connector,
+        {"event_id": "SINGLE-006"}
+    )
+
+    assert result["status"] == "failed"
+    assert result["attempts"] == 1
+    assert result["result"]["retryable"] is False
+    assert connector.send.call_count == 1
+
+
+def test_single_attempt_invalid_connector_response():
+    connector = Mock()
+    connector.send.return_value = "invalid response"
+
+    result = execute_single_attempt(
+        connector,
+        {"event_id": "SINGLE-007"}
+    )
+
+    assert result["status"] == "failed"
+    assert result["result"] is None
+    assert connector.send.call_count == 1
+
+
+# --------------------------------------------------
+# Tests for calculate_retry_delay()
+# --------------------------------------------------
+
+
+def test_calculate_retry_delay_exponential_backoff():
+    assert calculate_retry_delay(1, base_delay=2) == 2
+    assert calculate_retry_delay(2, base_delay=2) == 4
+    assert calculate_retry_delay(3, base_delay=2) == 8
+    assert calculate_retry_delay(4, base_delay=2) == 16
+
+
+def test_calculate_retry_delay_respects_maximum():
+    delay = calculate_retry_delay(
+        3,
+        base_delay=40
+    )
+
+    assert delay == 60
+    assert delay <= 60
+
+
+def test_calculate_retry_delay_uses_retry_after():
+    delay = calculate_retry_delay(
+        1,
+        base_delay=2,
+        retry_after=5
+    )
+
+    assert delay == 5
+
+
+def test_calculate_retry_delay_caps_retry_after():
+    delay = calculate_retry_delay(
+        1,
+        base_delay=2,
+        retry_after=120
+    )
+
+    assert delay == 60
+
+
+def test_calculate_retry_delay_invalid_retry_after_fallback():
+    delay = calculate_retry_delay(
+        1,
+        base_delay=2,
+        retry_after="invalid"
+    )
+
+    assert delay == 2
+
+
+def test_calculate_retry_delay_missing_retry_after():
+    delay = calculate_retry_delay(
+        2,
+        base_delay=3
+    )
+
+    assert delay == 6
+
+
+def test_calculate_retry_delay_rejects_invalid_attempt_number():
+    with pytest.raises(ValueError):
+        calculate_retry_delay(0)
+
+    with pytest.raises(ValueError):
+        calculate_retry_delay(-1)
+
+    with pytest.raises(ValueError):
+        calculate_retry_delay(True)
+
+
+def test_calculate_retry_delay_rejects_invalid_base_delay():
+    with pytest.raises(ValueError):
+        calculate_retry_delay(1, base_delay=-1)
+
+    with pytest.raises(ValueError):
+        calculate_retry_delay(1, base_delay=True)
+
+    with pytest.raises(ValueError):
+        calculate_retry_delay(1, base_delay=float("inf"))
+
+    with pytest.raises(ValueError):
+        calculate_retry_delay(1, base_delay=61)
