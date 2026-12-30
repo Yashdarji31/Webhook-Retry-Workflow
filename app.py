@@ -1,6 +1,5 @@
 from flask import Flask, jsonify, request
 
-from src.workflow import process_webhook
 from src.logger_config import configure_logger
 from src.approval import ApprovalManager
 from src.idempotency import EventDeduplicator
@@ -9,6 +8,7 @@ from src.validator import validate_webhook_payload
 from src.retry_scheduler import RetryScheduler
 from src.worker import WebhookWorker
 from src.transformer import transform_webhook_payload
+from src.worker_runner import WorkerRunner
 
 app = Flask(__name__)
 
@@ -29,6 +29,12 @@ worker = WebhookWorker(
     scheduler=retry_scheduler,
     database=database,
     approval_manager=approval_manager
+)
+
+# Initialize background worker runner.
+worker_runner = WorkerRunner(
+    worker=worker,
+    poll_interval=1
 )
 
 @app.route("/", methods=["GET"])
@@ -291,9 +297,25 @@ def process_approved_webhook():
     }), 202
 
 
+
 if __name__ == "__main__":
-    app.run(
-        host="127.0.0.1",
-        port=5000,
-        debug=True
-    )
+    import os
+
+    debug = True
+
+    # Start the worker only in the actual serving process.
+    if (
+        not debug
+        or os.environ.get("WERKZEUG_RUN_MAIN") == "true"
+    ):
+        worker_runner.start()
+
+    try:
+        app.run(
+            host="127.0.0.1",
+            port=5000,
+            debug=debug,
+            use_reloader=True
+        )
+    finally:
+        worker_runner.stop()
