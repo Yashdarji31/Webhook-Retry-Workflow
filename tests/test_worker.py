@@ -1,4 +1,7 @@
 import pytest
+import threading
+
+from src.worker_runner import WorkerRunner
 
 from src.database import Database
 from src.retry_scheduler import RetryScheduler
@@ -726,3 +729,104 @@ def test_worker_marks_approval_processed_after_success(
     assert results[0]["status"] == "completed"
     assert job["status"] == "completed"
     assert approval["status"] == "processed"
+
+
+def test_multiple_workers_process_jobs_concurrently(
+    worker,
+    sample_payload,
+    monkeypatch
+):
+    """
+    Multiple background workers should process different
+    SQLite retry jobs concurrently without duplicate claims.
+    """
+
+    from src import worker as worker_module
+
+    worker_count = 2
+
+    # Synchronize both jobs so they must be executing
+    # simultaneously before either delivery can finish.
+    barrier = threading.Barrier(worker_count)
+    both_started = threading.Event()
+
+    processed_event_ids = []
+    processed_lock = threading.Lock()
+
+    def simulate_concurrent_delivery(**kwargs):
+        event_id = kwargs["event_id"]
+
+        with processed_lock:
+            processed_event_ids.append(event_id)
+
+        # Both workers must reach this point together.
+        barrier.wait(timeout=5)
+
+        both_started.set()
+
+        return {
+            "status": "success",
+            "message": "Webhook delivered successfully",
+            "attempts": 1,
+            "result": {
+                "success": True,
+                "event_id": event_id
+            }
+        }
+
+    monkeypatch.setattr(
+        worker_module,
+        "execute_single_attempt",
+        simulate_concurrent_delivery
+    )
+
+    event_ids = [
+        "CONCURRENT-001",
+        "CONCURRENT-002"
+    ]
+
+    # Schedule two independent retry jobs.
+    for event_id in event_ids:
+        worker.scheduler.schedule_retry(
+            event_id=event_id,
+            payload={
+                **sample_payload,
+                "event_id": event_id
+            },
+            retry_config={
+                "failures_before_success": 0,
+                "max_retries": 3,
+                "base_delay": 1
+            },
+            attempt_number=0,
+            max_retries=3,
+            delay=0
+        )
+
+    runner = WorkerRunner(
+        worker=worker,
+        poll_interval=0.01,
+        worker_count=worker_count
+    )
+
+    try:
+        assert runner.start() is True
+
+        # Both jobs must reach the delivery function together.
+        assert both_started.wait(timeout=5)
+
+    finally:
+        assert runner.stop(timeout=5) is True
+
+    # Each event must have been delivered exactly once.
+    assert sorted(processed_event_ids) == sorted(event_ids)
+
+    assert len(processed_event_ids) == len(set(processed_event_ids))
+
+    # Both jobs must be completed in SQLite.
+    for event_id in event_ids:
+        job = worker.scheduler.get_job(event_id)
+
+        assert job["status"] == "completed"
+        assert job["attempt_number"] == 0
+        assert job["claimed_at"] is None
