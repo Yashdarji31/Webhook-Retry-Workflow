@@ -7,7 +7,7 @@ from src.database import Database
 from src.retry_scheduler import RetryScheduler
 from src.worker import WebhookWorker
 from src.approval import ApprovalManager
-
+from datetime import datetime, timedelta, timezone
 
 @pytest.fixture
 def worker(tmp_path):
@@ -961,3 +961,146 @@ def test_worker_pool_processes_multiple_jobs_without_duplicates(
 
         assert job["status"] == "completed"
         assert job["claimed_at"] is None
+
+
+def test_worker_recovers_job_after_actual_thread_crash(
+    worker,
+    sample_payload,
+    monkeypatch
+):
+    """
+    A replacement worker should recover a job abandoned
+    by a background thread that terminates unexpectedly.
+    """
+
+    from src import worker as worker_module
+    from src.worker_runner import WorkerRunner
+
+    event_id = "CRASH-RECOVERY-001"
+
+    worker.scheduler.schedule_retry(
+        event_id=event_id,
+        payload={
+            **sample_payload,
+            "event_id": event_id
+        },
+        retry_config={
+            "failures_before_success": 0,
+            "max_retries": 3,
+            "base_delay": 1
+        },
+        attempt_number=0,
+        max_retries=3,
+        delay=0
+    )
+
+    original_execute = worker_module.execute_single_attempt
+
+    crash_occurred = threading.Event()
+
+    crash_captured = threading.Event()
+
+    def capture_thread_exception(args):
+        if args.exc_type is SystemExit:
+            crash_captured.set()
+
+    monkeypatch.setattr(
+        threading,
+        "excepthook",
+        capture_thread_exception
+    )
+
+    def simulate_worker_crash(**kwargs):
+        crash_occurred.set()
+
+        # Simulate abrupt thread termination.
+        raise SystemExit("Simulated worker crash")
+
+    monkeypatch.setattr(
+        worker_module,
+        "execute_single_attempt",
+        simulate_worker_crash
+    )
+
+    crashed_runner = WorkerRunner(
+        worker=worker,
+        poll_interval=0.01,
+        worker_count=1
+    )
+
+    assert crashed_runner.start() is True
+
+    try:
+        assert crash_occurred.wait(timeout=5)
+
+        crashed_thread = crashed_runner._threads[0]
+        crashed_thread.join(timeout=5)
+
+        assert crash_captured.is_set()
+
+    finally:
+        assert crashed_runner.stop(timeout=5) is True
+
+    # The crashed worker must leave the job in processing.
+    job = worker.scheduler.get_job(event_id)
+
+    assert job["status"] == "processing"
+    assert job["claimed_at"] is not None
+
+    # Simulate the lease expiring.
+    stale_time = (
+        datetime.now(timezone.utc) - timedelta(minutes=10)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+
+    with worker.database.get_connection() as connection:
+        connection.execute(
+            """
+            UPDATE retry_jobs
+            SET claimed_at = ?
+            WHERE event_id = ?
+            """,
+            (stale_time, event_id)
+        )
+
+    # Restore normal delivery execution.
+    monkeypatch.setattr(
+        worker_module,
+        "execute_single_attempt",
+        original_execute
+    )
+
+    # Start a replacement worker.
+    replacement_runner = WorkerRunner(
+        worker=worker,
+        poll_interval=0.01,
+        worker_count=1
+    )
+
+    try:
+        assert replacement_runner.start() is True
+
+        recovered = threading.Event()
+
+        # Wait until the replacement worker completes the job.
+        import time
+
+        deadline = time.monotonic() + 5
+
+        while time.monotonic() < deadline:
+            job = worker.scheduler.get_job(event_id)
+
+            if job["status"] == "completed":
+                recovered.set()
+                break
+
+            time.sleep(0.01)
+
+        assert recovered.is_set()
+
+    finally:
+        assert replacement_runner.stop(timeout=5) is True
+
+    job = worker.scheduler.get_job(event_id)
+
+    assert job["status"] == "completed"
+    assert job["claimed_at"] is None
