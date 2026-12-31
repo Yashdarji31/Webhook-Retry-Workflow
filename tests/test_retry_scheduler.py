@@ -2,7 +2,8 @@ import pytest
 
 from src.database import Database
 from src.retry_scheduler import RetryScheduler
-
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 @pytest.fixture
 def scheduler(tmp_path):
@@ -307,6 +308,59 @@ def test_recover_stale_jobs(scheduler, sample_data):
     assert job["status"] == "scheduled"
     assert job["claimed_at"] is None
     assert job["last_error"] == "Worker lease expired"
+
+
+def test_concurrent_workers_recover_stale_job_only_once(
+    scheduler,
+    sample_data
+):
+    """
+    Multiple workers must not recover the same stale job twice.
+    """
+
+    scheduler.schedule_retry(**sample_data)
+
+    # Simulate a job abandoned by a crashed worker.
+    with scheduler.database.get_connection() as connection:
+        connection.execute(
+            """
+            UPDATE retry_jobs
+            SET status = 'processing',
+                claimed_at = '2020-01-01 00:00:00'
+            WHERE event_id = ?
+            """,
+            ("TEST-1001",)
+        )
+
+    barrier = Barrier(2)
+
+    def recover_job():
+        barrier.wait(timeout=5)
+
+        return scheduler.recover_stale_jobs(
+            timeout_seconds=300
+        )
+
+    # Execute recovery simultaneously from two threads.
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(recover_job)
+            for _ in range(2)
+        ]
+
+        results = [
+            future.result(timeout=10)
+            for future in futures
+        ]
+
+    job = scheduler.get_job("TEST-1001")
+
+    # Exactly one worker should recover the job.
+    assert results.count(["TEST-1001"]) == 1
+    assert results.count([]) == 1
+
+    assert job["status"] == "scheduled"
+    assert job["claimed_at"] is None
 
 
 def test_recover_stale_jobs_does_not_recover_fresh_jobs(
