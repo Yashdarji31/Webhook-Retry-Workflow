@@ -830,3 +830,134 @@ def test_multiple_workers_process_jobs_concurrently(
         assert job["status"] == "completed"
         assert job["attempt_number"] == 0
         assert job["claimed_at"] is None
+
+
+def test_worker_pool_processes_multiple_jobs_without_duplicates(
+    worker,
+    sample_payload,
+    monkeypatch
+):
+    """
+    Three workers should process ten scheduled jobs,
+    with genuine concurrency and no duplicate deliveries.
+    """
+
+    from src import worker as worker_module
+
+    worker_count = 3
+    total_jobs = 10
+
+    barrier = threading.Barrier(worker_count)
+    all_jobs_delivered = threading.Event()
+
+    processed_event_ids = []
+
+    active_workers = 0
+    max_active_workers = 0
+    call_count = 0
+
+    lock = threading.Lock()
+
+    def simulate_delivery(**kwargs):
+        nonlocal active_workers
+        nonlocal max_active_workers
+        nonlocal call_count
+
+        event_id = kwargs["event_id"]
+
+        with lock:
+            call_count += 1
+            current_call = call_count
+
+            active_workers += 1
+            max_active_workers = max(
+                max_active_workers,
+                active_workers
+            )
+
+            processed_event_ids.append(event_id)
+
+            if len(processed_event_ids) == total_jobs:
+                all_jobs_delivered.set()
+
+        try:
+            # Force the first three jobs to execute together.
+            if current_call <= worker_count:
+                barrier.wait(timeout=5)
+
+            return {
+                "status": "success",
+                "message": "Webhook delivered successfully",
+                "attempts": 1,
+                "result": {
+                    "success": True,
+                    "event_id": event_id
+                }
+            }
+
+        finally:
+            with lock:
+                active_workers -= 1
+
+    monkeypatch.setattr(
+        worker_module,
+        "execute_single_attempt",
+        simulate_delivery
+    )
+
+    event_ids = [
+        f"BATCH-{number:03d}"
+        for number in range(1, total_jobs + 1)
+    ]
+
+    # Schedule ten independent jobs.
+    for event_id in event_ids:
+        worker.scheduler.schedule_retry(
+            event_id=event_id,
+            payload={
+                **sample_payload,
+                "event_id": event_id
+            },
+            retry_config={
+                "failures_before_success": 0,
+                "max_retries": 3,
+                "base_delay": 1
+            },
+            attempt_number=0,
+            max_retries=3,
+            delay=0
+        )
+
+    runner = WorkerRunner(
+        worker=worker,
+        poll_interval=0.01,
+        worker_count=worker_count
+    )
+
+    try:
+        assert runner.start() is True
+
+        assert all_jobs_delivered.wait(timeout=10)
+
+    finally:
+        assert runner.stop(timeout=10) is True
+
+    # All ten events must be delivered.
+    assert len(processed_event_ids) == total_jobs
+
+    assert sorted(processed_event_ids) == sorted(event_ids)
+
+    # No event may be delivered more than once.
+    assert len(processed_event_ids) == len(
+        set(processed_event_ids)
+    )
+
+    # At least three deliveries must overlap.
+    assert max_active_workers >= worker_count
+
+    # Verify final persistent database states.
+    for event_id in event_ids:
+        job = worker.scheduler.get_job(event_id)
+
+        assert job["status"] == "completed"
+        assert job["claimed_at"] is None
