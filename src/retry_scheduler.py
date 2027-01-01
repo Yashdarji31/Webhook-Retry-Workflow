@@ -374,6 +374,7 @@ class RetryScheduler:
                 """
                 UPDATE retry_jobs
                 SET status = 'completed',
+                    attempt_number = attempt_number + 1,
                     claimed_at = NULL,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE event_id = ?

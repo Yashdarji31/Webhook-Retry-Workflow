@@ -64,7 +64,7 @@ def test_worker_completes_successful_job(
     assert results[0]["status"] == "completed"
 
     assert job["status"] == "completed"
-    assert job["attempt_number"] == 0
+    assert job["attempt_number"] == 1
 
 
 
@@ -828,7 +828,7 @@ def test_multiple_workers_process_jobs_concurrently(
         job = worker.scheduler.get_job(event_id)
 
         assert job["status"] == "completed"
-        assert job["attempt_number"] == 0
+        assert job["attempt_number"] == 1
         assert job["claimed_at"] is None
 
 

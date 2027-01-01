@@ -185,6 +185,9 @@ def test_mark_job_completed(scheduler, sample_data):
 
     assert result is True
     assert scheduler.get_job("TEST-1001")["status"] == "completed"
+    assert scheduler.get_job("TEST-1001")["attempt_number"] == (
+        sample_data["attempt_number"] + 1
+    )
 
 
 def test_mark_job_failed(scheduler, sample_data):
@@ -210,6 +213,7 @@ def test_mark_job_failed(scheduler, sample_data):
     assert result is True
     assert job["status"] == "failed"
     assert job["last_error"] == "Connection timeout"
+    assert job["attempt_number"] == 1
 
 
 def test_mark_job_completed_rejects_non_processing_job(
