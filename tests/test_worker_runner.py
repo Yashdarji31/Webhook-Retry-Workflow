@@ -123,3 +123,93 @@ def test_worker_runner_uses_one_job_per_thread():
 
     assert worker.calls >= 3
     assert all(limit == 1 for limit in worker.limits)
+
+def test_worker_runner_finishes_active_job_before_stopping():
+    class SlowWorker:
+        def __init__(self):
+            self.started = threading.Event()
+            self.release = threading.Event()
+            self.finished = threading.Event()
+
+        def run_once(self, limit=10):
+            self.started.set()
+
+            # Simulate a job currently being processed.
+            self.release.wait(timeout=5)
+
+            self.finished.set()
+            return []
+
+    worker = SlowWorker()
+
+    runner = WorkerRunner(
+        worker,
+        poll_interval=0.01,
+        worker_count=1
+    )
+
+    assert runner.start() is True
+
+    # Wait until the worker starts processing.
+    assert worker.started.wait(timeout=2)
+
+    result = {}
+
+    def stop_runner():
+        result["stopped"] = runner.stop(timeout=3)
+
+    stop_thread = threading.Thread(target=stop_runner)
+    stop_thread.start()
+
+    try:
+        # Wait until stop() has actually requested shutdown.
+        assert runner._stop_event.wait(timeout=2)
+
+        # Allow the active job to finish.
+        worker.release.set()
+
+        stop_thread.join(timeout=5)
+
+        assert not stop_thread.is_alive()
+        assert result["stopped"] is True
+        assert worker.finished.is_set()
+
+    finally:
+        worker.release.set()
+        if stop_thread.is_alive():
+            stop_thread.join(timeout=5)
+
+    assert runner._threads == []
+
+def test_worker_runner_returns_false_when_shutdown_times_out():
+    class SlowWorker:
+        def __init__(self):
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        def run_once(self, limit=10):
+            self.started.set()
+            self.release.wait(timeout=5)
+            return []
+
+    worker = SlowWorker()
+
+    runner = WorkerRunner(
+        worker,
+        poll_interval=0.01,
+        worker_count=1
+    )
+
+    assert runner.start() is True
+    assert worker.started.wait(timeout=2)
+
+    # Shutdown should time out because the job is still running.
+    assert runner.stop(timeout=0.1) is False
+
+    # Release the active job.
+    worker.release.set()
+
+    # A second stop call should successfully clean up the thread.
+    assert runner.stop(timeout=2) is True
+
+    assert runner._threads == []
