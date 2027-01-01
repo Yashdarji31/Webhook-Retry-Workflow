@@ -213,3 +213,43 @@ def test_worker_runner_returns_false_when_shutdown_times_out():
     assert runner.stop(timeout=2) is True
 
     assert runner._threads == []
+
+def test_worker_runner_status_before_start():
+    worker = FakeWorker()
+    runner = WorkerRunner(
+        worker,
+        worker_count=3
+    )
+
+    status = runner.get_status()
+
+    assert status == {
+        "configured_workers": 3,
+        "active_workers": 0,
+        "running": False
+    }
+
+
+def test_worker_runner_status_while_running():
+    worker = FakeWorker()
+    runner = WorkerRunner(
+        worker,
+        poll_interval=0.01,
+        worker_count=3
+    )
+
+    assert runner.start() is True
+
+    try:
+        assert worker.executed.wait(timeout=2)
+
+        status = runner.get_status()
+
+        assert status == {
+            "configured_workers": 3,
+            "active_workers": 3,
+            "running": True
+        }
+
+    finally:
+        assert runner.stop() is True

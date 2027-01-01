@@ -53,6 +53,20 @@ def health_check():
     }), 200
 
 
+@app.route("/worker/stats", methods=["GET"])
+def worker_statistics():
+
+    job_statistics = retry_scheduler.get_job_statistics()
+    worker_status = worker_runner.get_status()
+
+    return jsonify({
+        "status": "success",
+        "statistics": {
+            **job_statistics,
+            **worker_status
+        }
+    }), 200
+
 @app.route("/webhook", methods=["POST"])
 def receive_webhook():
 

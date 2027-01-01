@@ -6,6 +6,7 @@ from src.approval import ApprovalManager
 from src.idempotency import EventDeduplicator
 from src.retry_scheduler import RetryScheduler
 from src.worker import WebhookWorker
+from src.worker_runner import WorkerRunner
 
 
 @pytest.fixture
@@ -24,6 +25,12 @@ def client(tmp_path):
         scheduler=app_module.retry_scheduler,
         database=database,
         approval_manager=app_module.approval_manager
+    )
+
+        # Initialize worker runner using the test worker.
+    app_module.worker_runner = WorkerRunner(
+        worker=app_module.worker,
+        poll_interval=1
     )
 
     app_module.app.config["TESTING"] = True
@@ -61,6 +68,61 @@ def test_health_endpoint(client):
     assert response.status_code == 200
     assert response.json["status"] == "healthy"
 
+
+def test_worker_statistics_endpoint_empty_database(client):
+    response = client.get("/worker/stats")
+
+    assert response.status_code == 200
+
+    assert response.json["status"] == "success"
+
+    stats = response.json["statistics"]
+
+    assert stats["total_jobs"] == 0
+    assert stats["scheduled_jobs"] == 0
+    assert stats["processing_jobs"] == 0
+    assert stats["completed_jobs"] == 0
+    assert stats["failed_jobs"] == 0
+    assert stats["total_attempts"] == 0
+
+    assert stats["configured_workers"] == 3
+    assert stats["active_workers"] == 0
+    assert stats["running"] is False
+
+
+def test_worker_statistics_endpoint_with_scheduled_job(client):
+    app_module.retry_scheduler.schedule_retry(
+        event_id="STATS-API-001",
+        payload={
+            "event_id": "STATS-API-001",
+            "event_type": "order.created",
+            "data": {
+                "order_id": "ORD-STATS-001",
+                "amount": 2500
+            }
+        },
+        retry_config={
+            "failures_before_success": 0,
+            "max_retries": 3,
+            "base_delay": 1
+        },
+        attempt_number=0,
+        max_retries=3,
+        delay=0
+    )
+
+    response = client.get("/worker/stats")
+
+    assert response.status_code == 200
+
+    stats = response.json["statistics"]
+
+    assert stats["total_jobs"] == 1
+    assert stats["scheduled_jobs"] == 1
+    assert stats["processing_jobs"] == 0
+    assert stats["completed_jobs"] == 0
+    assert stats["failed_jobs"] == 0
+    assert stats["total_attempts"] == 0
 
 # --------------------------------------------------
 # WEBHOOK ENDPOINT TESTS

@@ -45,6 +45,24 @@ class WorkerRunner:
         # Protect start and stop operations.
         self._lock = threading.Lock()
 
+
+    def get_status(self):
+        """
+        Return the current background worker status.
+        """
+
+        with self._lock:
+            active_workers = sum(
+                thread.is_alive()
+                for thread in self._threads
+            )
+
+            return {
+                "configured_workers": self.worker_count,
+                "active_workers": active_workers,
+                "running": active_workers > 0
+            }
+
     def start(self):
         """
         Start multiple background worker threads.

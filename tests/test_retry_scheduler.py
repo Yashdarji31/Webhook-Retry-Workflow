@@ -537,3 +537,71 @@ def test_reschedule_job_preserves_payload_and_retry_config(
     assert job["payload"] == sample_data["payload"]
     assert job["retry_config"] == sample_data["retry_config"]
     assert job["max_retries"] == 3
+
+
+def test_get_job_statistics_returns_zero_for_empty_database(
+    scheduler
+):
+    """
+    Empty database should return zero for every statistic.
+    """
+
+    stats = scheduler.get_job_statistics()
+
+    assert stats == {
+        "total_jobs": 0,
+        "scheduled_jobs": 0,
+        "processing_jobs": 0,
+        "completed_jobs": 0,
+        "failed_jobs": 0,
+        "total_attempts": 0
+    }
+
+
+def test_get_job_statistics_counts_jobs_by_status(
+    scheduler,
+    sample_data
+):
+    """
+    Statistics should accurately count jobs and attempts.
+    """
+
+    # Create four jobs with different statuses.
+    for index, status in enumerate([
+        "scheduled",
+        "processing",
+        "completed",
+        "failed"
+    ]):
+        event_id = f"STATS-{index}"
+
+        scheduler.schedule_retry(
+            **{
+                **sample_data,
+                "event_id": event_id,
+                "payload": {
+                    **sample_data["payload"],
+                    "event_id": event_id
+                },
+                "attempt_number": index
+            }
+        )
+
+        with scheduler.database.get_connection() as connection:
+            connection.execute(
+                """
+                UPDATE retry_jobs
+                SET status = ?
+                WHERE event_id = ?
+                """,
+                (status, event_id)
+            )
+
+    stats = scheduler.get_job_statistics()
+
+    assert stats["total_jobs"] == 4
+    assert stats["scheduled_jobs"] == 1
+    assert stats["processing_jobs"] == 1
+    assert stats["completed_jobs"] == 1
+    assert stats["failed_jobs"] == 1
+    assert stats["total_attempts"] == 6

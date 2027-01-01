@@ -190,6 +190,54 @@ class RetryScheduler:
 
         return job
 
+
+    def get_job_statistics(self):
+        """
+        Retrieve aggregate statistics for all retry jobs.
+        """
+
+        with self.database.get_connection() as connection:
+            row = connection.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_jobs,
+
+                    COALESCE(
+                        SUM(CASE WHEN status = 'scheduled'
+                            THEN 1 ELSE 0 END),
+                        0
+                    ) AS scheduled_jobs,
+
+                    COALESCE(
+                        SUM(CASE WHEN status = 'processing'
+                            THEN 1 ELSE 0 END),
+                        0
+                    ) AS processing_jobs,
+
+                    COALESCE(
+                        SUM(CASE WHEN status = 'completed'
+                            THEN 1 ELSE 0 END),
+                        0
+                    ) AS completed_jobs,
+
+                    COALESCE(
+                        SUM(CASE WHEN status = 'failed'
+                            THEN 1 ELSE 0 END),
+                        0
+                    ) AS failed_jobs,
+
+                    COALESCE(
+                        SUM(attempt_number),
+                        0
+                    ) AS total_attempts
+
+                FROM retry_jobs
+                """
+            ).fetchone()
+
+        return dict(row)
+
+
     def get_due_jobs(self, limit=10):
         """
         Retrieve scheduled jobs whose execution time has arrived.
