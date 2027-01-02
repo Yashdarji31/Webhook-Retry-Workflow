@@ -1,4 +1,6 @@
 import threading
+import time
+import pytest
 
 from src.worker_runner import WorkerRunner
 
@@ -223,11 +225,12 @@ def test_worker_runner_status_before_start():
 
     status = runner.get_status()
 
-    assert status == {
-        "configured_workers": 3,
-        "active_workers": 0,
-        "running": False
-    }
+    assert status["configured_workers"] == 3
+    assert status["active_workers"] == 0
+    assert status["running"] is False
+    assert status["healthy_workers"] == 0
+    assert status["unhealthy_workers"] == 0
+    assert status["workers"] == []
 
 
 def test_worker_runner_status_while_running():
@@ -245,11 +248,85 @@ def test_worker_runner_status_while_running():
 
         status = runner.get_status()
 
-        assert status == {
-            "configured_workers": 3,
-            "active_workers": 3,
-            "running": True
-        }
+        assert status["configured_workers"] == 3
+        assert status["active_workers"] == 3
+        assert status["running"] is True
+        assert status["healthy_workers"] == 3
+        assert status["unhealthy_workers"] == 0
+        assert len(status["workers"]) == 3
+
+        for worker_status in status["workers"]:
+            assert worker_status["health"] == "healthy"
+            assert worker_status["status"] in ("idle", "running")
+            assert worker_status["worker_id"] is not None
 
     finally:
         assert runner.stop() is True
+
+def test_worker_runner_detects_blocked_worker():
+    class BlockingWorker:
+        def __init__(self):
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        def run_once(self, limit=1):
+            self.started.set()
+            self.release.wait(timeout=2)
+            return []
+
+    worker = BlockingWorker()
+
+    runner = WorkerRunner(
+        worker,
+        poll_interval=0.01,
+        worker_count=1,
+        heartbeat_interval=0.05,
+        heartbeat_timeout=0.2
+    )
+
+    assert runner.start() is True
+
+    try:
+        assert worker.started.wait(timeout=2)
+
+        time.sleep(0.3)
+
+        status = runner.get_status()
+
+        assert status["active_workers"] == 1
+        assert status["healthy_workers"] == 0
+        assert status["unhealthy_workers"] == 1
+        assert status["workers"][0]["health"] == "unhealthy"
+
+    finally:
+        worker.release.set()
+        assert runner.stop(timeout=2) is True
+
+
+@pytest.mark.parametrize(
+    "heartbeat_interval, heartbeat_timeout",
+    [
+        (0, 10),
+        (-1, 10),
+        (True, 10),
+        ("1", 10),
+        (None, 10),
+        (1, 0),
+        (1, -1),
+        (1, True),
+        (1, "10"),
+        (1, None),
+        (2, 2),
+        (3, 2),
+    ]
+)
+def test_worker_runner_validates_heartbeat_configuration(
+    heartbeat_interval,
+    heartbeat_timeout
+):
+    with pytest.raises(ValueError):
+        WorkerRunner(
+            FakeWorker(),
+            heartbeat_interval=heartbeat_interval,
+            heartbeat_timeout=heartbeat_timeout
+        )
